@@ -1,0 +1,5 @@
+menuconfig MODULES_BIROTOR_MOCAP_ESTIMATOR
+	bool "birotor_mocap_estimator"
+	default n
+	---help---
+	    Enable the custom mocap + gyro estimator for the fast-spinning birotor.

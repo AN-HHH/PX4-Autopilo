@@ -48,6 +48,7 @@ set(msg_files
 	Airspeed.msg
 	AirspeedWind.msg
 	AutotuneAttitudeControlStatus.msg
+	BirotorEstimatorState.msg
 	ButtonEvent.msg
 	CameraCapture.msg
 	CameraStatus.msg

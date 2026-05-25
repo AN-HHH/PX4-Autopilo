@@ -14,11 +14,16 @@ static constexpr float kUpwardLiftSpinSign = -1.f;
 // actuator_motors[0] 和 actuator_motors[1] 允许输出负值。
 // 负值输出是否真正让电调反转，还取决于后端 UAVCAN / ESC 是否支持反转命令。
 static constexpr int kMotor01ReversibleFlags = (1 << 0) | (1 << 1);
+
+// birotor_estimator_state 最大允许延迟。
+// 控制周期为 20 ms，这里先允许 200 ms。
+// 如果你的 OptiTrack 链路稳定，可以改成 100000。
+static constexpr uint64_t kEstimatorMaxAgeUs = 200000;
 }
 
 MyController::MyController() :
 	ModuleParams(nullptr),
-	ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::rate_ctrl)
+	px4::ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::rate_ctrl)
 {
 }
 
@@ -44,6 +49,8 @@ void MyController::controllerStep(float tk, float dt,
 				  ControllerState &xc,
 				  ControllerOutput &out)
 {
+	(void)tk;
+
 	const float phi = xp.phi;
 	const float theta = xp.theta;
 	const float psi = xp.psi;
@@ -232,11 +239,9 @@ void MyController::controllerStep(float tk, float dt,
 	/*
 	 * 保留原来的“转速限幅”逻辑，但把范围从 [0, _omega_max]
 	 * 改成 [-_omega_max, 0]。
-	 *
-	 * 这样飞机工作时旋翼必须为负数，0 表示停转。
 	 */
-	out.omega1_cmd = math::constrain(weff1_cmd+r, -_omega_max, 0.f);
-	out.omega2_cmd = math::constrain(weff2_cmd+r, -_omega_max, 0.f);
+	out.omega1_cmd = math::constrain(weff1_cmd + r, -_omega_max, 0.f);
+	out.omega2_cmd = math::constrain(weff2_cmd + r, -_omega_max, 0.f);
 
 	out.T1_cmd = T1_cmd;
 	out.T2_cmd = T2_cmd;
@@ -259,12 +264,8 @@ void MyController::Run()
 
 	const uint64_t now_us = hrt_absolute_time();
 
-	if (_att_sub.updated()) {
-		_att_sub.copy(&_att);
-	}
-
-	if (_ang_vel_sub.updated()) {
-		_ang_vel_sub.copy(&_ang_vel);
+	if (_birotor_state_sub.updated()) {
+		_birotor_state_sub.copy(&_birotor_state);
 	}
 
 	if (_manual_sub.updated()) {
@@ -306,6 +307,7 @@ void MyController::Run()
 			if (!PX4_ISFINITE(_motor1_rpm_meas)) {
 				_motor1_rpm_meas = rpm_estimate_reverse;
 			}
+
 			if (!PX4_ISFINITE(_motor2_rpm_meas)) {
 				_motor2_rpm_meas = rpm_estimate_reverse;
 			}
@@ -348,8 +350,105 @@ void MyController::Run()
 		return;
 	}
 
-	matrix::Quatf q_att(_att.q);
-	const matrix::Eulerf euler(q_att);
+	/*
+	 * ==============================================================
+	 * 使用 birotor_estimator_state 替代原 EKF2 状态
+	 * ==============================================================
+	 *
+	 * 约定：
+	 * 1. q[0..3] = [w, x, y, z]
+	 * 2. angular_velocity[0..2] = [p, q, r]，单位 rad/s
+	 * 3. position[2] / velocity[2] 已经是 Z 轴向下为正
+	 * 4. timestamp 是 PX4 开机时间轴，不能是 UNIX 网络时间
+	 */
+
+	const float q0 = _birotor_state.q[0];
+	const float q1 = _birotor_state.q[1];
+	const float q2 = _birotor_state.q[2];
+	const float q3 = _birotor_state.q[3];
+
+	const bool estimator_time_valid =
+		(_birotor_state.timestamp != 0) &&
+		(now_us >= _birotor_state.timestamp) &&
+		((now_us - _birotor_state.timestamp) < kEstimatorMaxAgeUs);
+
+	const bool estimator_q_finite =
+		PX4_ISFINITE(q0) &&
+		PX4_ISFINITE(q1) &&
+		PX4_ISFINITE(q2) &&
+		PX4_ISFINITE(q3);
+
+	const float q_norm = sqrtf(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+
+	const bool estimator_q_norm_valid =
+		estimator_q_finite &&
+		PX4_ISFINITE(q_norm) &&
+		(q_norm > 0.5f) &&
+		(q_norm < 1.5f);
+
+	const bool estimator_omega_valid =
+		PX4_ISFINITE(_birotor_state.angular_velocity[0]) &&
+		PX4_ISFINITE(_birotor_state.angular_velocity[1]) &&
+		PX4_ISFINITE(_birotor_state.angular_velocity[2]);
+
+	const bool estimator_valid =
+		_birotor_state.valid &&
+		_birotor_state.mocap_valid &&
+		_birotor_state.gyro_valid &&
+		_birotor_state.bias_valid &&
+		estimator_time_valid &&
+		estimator_q_norm_valid &&
+		estimator_omega_valid;
+
+	if (!estimator_valid) {
+		_xc.alpha_cf = 0.f;
+		_xc.alpha_sf = 0.f;
+		_xc.eta_u = 0.f;
+
+		_last_omega1_cmd = 0.f;
+		_last_omega2_cmd = 0.f;
+
+		actuator_motors_s motors{};
+		motors.timestamp = now_us;
+		motors.timestamp_sample = now_us;
+		motors.reversible_flags = 0;
+
+		for (int i = 0; i < actuator_motors_s::NUM_CONTROLS; i++) {
+			motors.control[i] = NAN;
+		}
+
+		motors.control[0] = 0.f;
+		motors.control[1] = 0.f;
+
+		_actuator_motors_pub.publish(motors);
+
+		if ((now_us - _last_invalid_warn_us) > 1000000) {
+			const float estimator_age_s =
+				(_birotor_state.timestamp != 0 && now_us >= _birotor_state.timestamp) ?
+				((now_us - _birotor_state.timestamp) * 1e-6f) : 999.f;
+
+			PX4_WARN("birotor_estimator_state invalid: valid=%d mocap=%d gyro=%d bias=%d age=%.3f qn=%.3f",
+				 (int)_birotor_state.valid,
+				 (int)_birotor_state.mocap_valid,
+				 (int)_birotor_state.gyro_valid,
+				 (int)_birotor_state.bias_valid,
+				 (double)estimator_age_s,
+				 (double)q_norm);
+
+			_last_invalid_warn_us = now_us;
+		}
+
+		return;
+	}
+
+	float q_normed[4] {};
+	q_normed[0] = q0 / q_norm;
+	q_normed[1] = q1 / q_norm;
+	q_normed[2] = q2 / q_norm;
+	q_normed[3] = q3 / q_norm;
+
+	matrix::Quatf q_est(q_normed);
+	const matrix::Eulerf euler(q_est);
 
 	// 滚转角 / 俯仰角超过 20 度时，立即 disarm 并停止两个电机
 	const float attitude_disarm_limit_rad = 20.0f * M_PI_F / 180.0f;
@@ -377,11 +476,12 @@ void MyController::Run()
 
 			_vehicle_command_pub.publish(vcmd);
 
-		//	_attitude_disarm_sent = true;
+			// 如果你希望只发送一次 disarm，就取消下面这一行注释。
+			// _attitude_disarm_sent = true;
 
 			PX4_WARN("attitude limit exceeded: roll=%.1f deg pitch=%.1f deg, disarm",
-				(double)(euler.phi() * 180.0f / M_PI_F),
-				(double)(euler.theta() * 180.0f / M_PI_F));
+				 (double)(euler.phi() * 180.0f / M_PI_F),
+				 (double)(euler.theta() * 180.0f / M_PI_F));
 		}
 
 		// 立即清零控制器内部状态
@@ -410,9 +510,9 @@ void MyController::Run()
 		return;
 	}
 
-	const float p = _ang_vel.xyz[0];
-	const float q = _ang_vel.xyz[1];
-	const float r = _ang_vel.xyz[2];
+	const float p = _birotor_state.angular_velocity[0];
+	const float q = _birotor_state.angular_velocity[1];
+	const float r = _birotor_state.angular_velocity[2];
 
 	const bool rpm1_valid =
 		PX4_ISFINITE(_motor1_rpm_meas) && (fabsf(_motor1_rpm_meas) >= _min_rpm_for_feedback);
@@ -447,6 +547,10 @@ void MyController::Run()
 		const float x = tanf(tilt_x);
 		const float y = tanf(tilt_y);
 
+		/*
+		 * Z 轴向下：
+		 * 这里保持第三项为 +1，不要改成 -1。
+		 */
 		matrix::Vector3f zd_cmd_E(x, y, 1.f);
 		const float n = zd_cmd_E.norm();
 
@@ -530,22 +634,55 @@ void MyController::Run()
 
 	motors.control[0] = motor1_norm;
 	motors.control[1] = motor2_norm;
-	// motors.control[0] = 1;
-	// motors.control[1] = 1;
 
 	_actuator_motors_pub.publish(motors);
 
-	// 发布控制器内部数据
+	/*
+	 * 发布控制器内部数据
+	 *
+	 * 这里把 birotor_estimator_state 的状态也一并发布，
+	 * 方便你在 PlotJuggler 里同时查看：
+	 * 估计器输入状态 + 控制器内部变量 + 最终电机命令。
+	 */
 	my_controller_status_s st{};
 	st.timestamp = now_us;
+	st.timestamp_sample = _birotor_state.timestamp_sample;
+
+	st.estimator_timestamp = _birotor_state.timestamp;
+	st.estimator_timestamp_sample = _birotor_state.timestamp_sample;
+
+	st.estimator_valid = _birotor_state.valid;
+	st.mocap_valid = _birotor_state.mocap_valid;
+	st.gyro_valid = _birotor_state.gyro_valid;
+	st.bias_valid = _birotor_state.bias_valid;
+
+	st.estimator_reset_counter = _birotor_state.reset_counter;
+
+	// Z 轴向下：这里直接记录估计器输出，不做反号。
+	for (int i = 0; i < 3; i++) {
+		st.position[i] = _birotor_state.position[i];
+		st.velocity[i] = _birotor_state.velocity[i];
+		st.gyro_bias[i] = _birotor_state.gyro_bias[i];
+	}
+
+	for (int i = 0; i < 4; i++) {
+		st.att_q[i] = q_normed[i];
+	}
 
 	st.phi = xp.phi;
 	st.theta = xp.theta;
 	st.psi = xp.psi;
 
-	st.p = xp.p;
-	st.q = xp.q;
-	st.r = xp.r;
+	st.rate_p = xp.p;
+	st.rate_q = xp.q;
+	st.rate_r = xp.r;
+
+	st.mocap_age_s = _birotor_state.mocap_age_s;
+	st.mocap_dt_s = _birotor_state.mocap_dt_s;
+	st.attitude_residual_norm = _birotor_state.attitude_residual_norm;
+	st.position_residual_norm = _birotor_state.position_residual_norm;
+
+	st.gyro_device_id = _birotor_state.gyro_device_id;
 
 	st.omega1_meas = xp.omega1;
 	st.omega2_meas = xp.omega2;
@@ -575,8 +712,14 @@ void MyController::Run()
 	st.u1_cmd = ctrl_out.u1_cmd;
 	st.delta = ctrl_out.delta;
 
+	st.t1_cmd = ctrl_out.T1_cmd;
+	st.t2_cmd = ctrl_out.T2_cmd;
+
 	st.omega1_cmd = omega1_cmd;
 	st.omega2_cmd = omega2_cmd;
+
+	st.motor1_norm = motor1_norm;
+	st.motor2_norm = motor2_norm;
 
 	_my_controller_status_pub.publish(st);
 }
@@ -616,6 +759,12 @@ int MyController::print_status()
 		 (double)_xc.alpha_sf,
 		 (double)_xc.eta_u);
 
+	PX4_INFO("estimator valid=%d mocap=%d gyro=%d bias=%d",
+		 (int)_birotor_state.valid,
+		 (int)_birotor_state.mocap_valid,
+		 (int)_birotor_state.gyro_valid,
+		 (int)_birotor_state.bias_valid);
+
 	return 0;
 }
 
@@ -635,9 +784,15 @@ int MyController::print_usage(const char *reason)
 ### Description
 Single-axis birotor controller.
 
+State source:
+- subscribe birotor_estimator_state
+- q[0:3] is converted to Euler angle phi/theta/psi
+- angular_velocity[0:3] is used as body rates p/q/r
+- z axis convention is positive down
+
 Manual mapping:
 - manual.yaw / manual.pitch -> desired force direction
-- manual.throttle -> total thrust magnitude, 0.5mg to 1.5mg
+- manual.throttle -> total thrust magnitude, 0.0mg to 3.0mg
 
 Output:
 - publish actuator_motors[0:1] as negative normalized reverse-speed commands
