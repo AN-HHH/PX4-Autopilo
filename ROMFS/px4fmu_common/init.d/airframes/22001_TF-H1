@@ -15,17 +15,25 @@
 
 param set-default MAV_TYPE 2
 
+param set-default EKF2_EN 0
+param set-default LPE_EN 0
+param set-default ATT_EN 0
+
+ekf2 stop
+local_position_estimator stop
+attitude_estimator_q stop
+
 param set-default CA_AIRFRAME 0
 param set-default CA_ROTOR_COUNT 2
 
-param set-default CA_ROTOR0_PX  0.17
+param set-default CA_ROTOR0_PX  0.19
 param set-default CA_ROTOR0_PY  0.0
-param set-default CA_ROTOR0_PZ  0.0
+param set-default CA_ROTOR0_PZ  0.03
 param set-default CA_ROTOR0_KM  0.05
 
-param set-default CA_ROTOR1_PX -0.17
+param set-default CA_ROTOR1_PX -0.19
 param set-default CA_ROTOR1_PY  0.0
-param set-default CA_ROTOR1_PZ  0.0
+param set-default CA_ROTOR1_PZ  0.03
 param set-default CA_ROTOR1_KM  0.05
 
 birotor_mocap_estimator start

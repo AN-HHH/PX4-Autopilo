@@ -112,6 +112,7 @@ px4_add_romfs_files(
 
 	17001_flightgear_tf-g1
 	17002_flightgear_tf-g2
+	22002_gz_birotor_vision
 
 	71001_gazebo-classic_spacecraft_dart
 	71002_gz_spacecraft_2d

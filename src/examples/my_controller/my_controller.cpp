@@ -3,725 +3,656 @@
 #include <drivers/drv_hrt.h>
 #include <lib/mathlib/mathlib.h>
 
+#include <cfloat>
 #include <cmath>
 
 namespace
 {
-// 本控制器的物理约定：负转速 / 反转 = 产生向上升力。
-// 如果以后又改回“正转速产生向上升力”，只需要把这里改成 1.f。
-static constexpr float kUpwardLiftSpinSign = -1.f;
+constexpr int kMotor01ReversibleFlags = (1 << 0) | (1 << 1);
+constexpr uint64_t kEstimatorMaxAgeUs = 200000;
+constexpr float kAttitudePeriod = 0.004f;
+constexpr float kVelocityPeriod = 0.012f;
+constexpr float kPositionPeriod = 0.024f;
 
-// actuator_motors[0] 和 actuator_motors[1] 允许输出负值。
-// 负值输出是否真正让电调反转，还取决于后端 UAVCAN / ESC 是否支持反转命令。
-static constexpr int kMotor01ReversibleFlags = (1 << 0) | (1 << 1);
+matrix::Vector3f multiplyElements(const matrix::Vector3f &a, const matrix::Vector3f &b)
+{
+	return matrix::Vector3f(a(0) * b(0), a(1) * b(1), a(2) * b(2));
+}
 
-// birotor_estimator_state 最大允许延迟。
-// 控制周期为 20 ms，这里先允许 200 ms。
-// 如果你的 OptiTrack 链路稳定，可以改成 100000。
-static constexpr uint64_t kEstimatorMaxAgeUs = 200000;
+matrix::Vector3f constrainElements(const matrix::Vector3f &value, const matrix::Vector3f &limit)
+{
+	return matrix::Vector3f(
+		math::constrain(value(0), -limit(0), limit(0)),
+		math::constrain(value(1), -limit(1), limit(1)),
+		math::constrain(value(2), -limit(2), limit(2)));
+}
 }
 
 MyController::MyController() :
 	ModuleParams(nullptr),
 	px4::ScheduledWorkItem(MODULE_NAME, px4::wq_configurations::rate_ctrl)
 {
+	resetControllerState();
+}
+
+MyController::~MyController()
+{
+	_birotor_state_sub.unregisterCallback();
 }
 
 bool MyController::init()
 {
-	ScheduleOnInterval(20000); // 20 ms
+	// The estimator publishes at the MATLAB Ts_att = 0.004 s rate. Triggering
+	// directly removes an otherwise fixed extra work-queue cycle of phase lag.
+	if (!_birotor_state_sub.registerCallback()) {
+		PX4_ERR("birotor estimator callback registration failed");
+		return false;
+	}
+
 	return true;
 }
 
-float MyController::signNZ(float x)
+void MyController::resetControllerState()
 {
-	return x >= 0.f ? 1.f : -1.f;
+	_state = ControllerState{};
+	_attitude_tick = 0;
 }
 
-float MyController::yawDrag(float r) const
+void MyController::publishStoppedMotors(uint64_t now_us)
 {
-	return _d1 * r + _d2 * fabsf(r) * r;
+	actuator_motors_s motors{};
+	motors.timestamp = now_us;
+	motors.timestamp_sample = now_us;
+	motors.reversible_flags = kMotor01ReversibleFlags;
+
+	for (int i = 0; i < actuator_motors_s::NUM_CONTROLS; ++i) {
+		motors.control[i] = NAN;
+	}
+
+	motors.control[0] = 0.f;
+	motors.control[1] = 0.f;
+	_actuator_motors_pub.publish(motors);
 }
 
-void MyController::controllerStep(float tk, float dt,
-				  const PlantState &xp,
-				  const ControllerCommand &cmd,
-				  ControllerState &xc,
-				  ControllerOutput &out)
+void MyController::minJerkReference(float t, float duration,
+				    const matrix::Vector3f &start,
+				    const matrix::Vector3f &finish,
+				    const matrix::Vector3f &finish_velocity,
+				    TrajectoryReference &reference) const
 {
-	(void)tk;
+	if (duration <= FLT_EPSILON) {
+		reference.position = finish;
+		reference.velocity = finish_velocity;
+		return;
+	}
 
-	const float phi = xp.phi;
-	const float theta = xp.theta;
-	const float psi = xp.psi;
-	const float p = xp.p;
-	const float q = xp.q;
-	const float r = xp.r;
-	const float omega1 = xp.omega1;
-	const float omega2 = xp.omega2;
+	const float time = math::constrain(t, 0.f, duration);
+	const float time2 = time * time;
+	const float time3 = time2 * time;
+	const float time4 = time3 * time;
+	const float time5 = time4 * time;
+	const float duration2 = duration * duration;
+	const float duration3 = duration2 * duration;
+	const float duration4 = duration3 * duration;
+	const float duration5 = duration4 * duration;
+	const matrix::Vector3f displacement = finish - start;
+	// Quintic boundary-value transition: p/v/a are continuous with the
+	// supplied MATLAB figure-eight at t=0 (whose initial acceleration is 0).
+	const matrix::Vector3f a3 = (displacement * 10.f - finish_velocity * (4.f * duration)) / duration3;
+	const matrix::Vector3f a4 = (displacement * -15.f + finish_velocity * (7.f * duration)) / duration4;
+	const matrix::Vector3f a5 = (displacement * 6.f - finish_velocity * (3.f * duration)) / duration5;
 
-	const float cphi = cosf(phi);
-	const float sphi = sinf(phi);
-	const float cth = cosf(theta);
-	const float sth = sinf(theta);
-	const float cpsi = cosf(psi);
-	const float spsi = sinf(psi);
+	reference.position = start + a3 * time3 + a4 * time4 + a5 * time5;
+	reference.velocity = a3 * (3.f * time2) + a4 * (4.f * time3) + a5 * (5.f * time4);
+	reference.acceleration = a3 * (6.f * time) + a4 * (12.f * time2) + a5 * (20.f * time3);
+	reference.jerk = a3 * 6.f + a4 * (24.f * time) + a5 * (60.f * time2);
+}
 
-	matrix::Dcmf R;
+void MyController::figure8Reference(float t, TrajectoryReference &reference,
+				    const matrix::Vector3f &time_shift) const
+{
+	const matrix::Vector3f center = _trajectory_origin_ned + matrix::Vector3f(0.f, 0.f, -0.9f);
+	const float sx = _trajectory_omega * (t + time_shift(0));
+	const float sy = 2.f * _trajectory_omega * (t + time_shift(1));
+	const float sz = _trajectory_omega * (t + time_shift(2));
 
-	R(0, 0) = cpsi * cth;
-	R(0, 1) = cpsi * sth * sphi - spsi * cphi;
-	R(0, 2) = cpsi * sth * cphi + spsi * sphi;
+	reference.position = center + matrix::Vector3f(
+		_trajectory_ax * sinf(sx),
+		_trajectory_ay * sinf(sy),
+		_trajectory_az * sinf(sz));
+	reference.velocity = matrix::Vector3f(
+		_trajectory_ax * _trajectory_omega * cosf(sx),
+		_trajectory_ay * 2.f * _trajectory_omega * cosf(sy),
+		_trajectory_az * _trajectory_omega * cosf(sz));
+	reference.acceleration = matrix::Vector3f(
+		-_trajectory_ax * _trajectory_omega * _trajectory_omega * sinf(sx),
+		-_trajectory_ay * 4.f * _trajectory_omega * _trajectory_omega * sinf(sy),
+		-_trajectory_az * _trajectory_omega * _trajectory_omega * sinf(sz));
+	reference.jerk = matrix::Vector3f(
+		-_trajectory_ax * _trajectory_omega * _trajectory_omega * _trajectory_omega * cosf(sx),
+		-_trajectory_ay * 8.f * _trajectory_omega * _trajectory_omega * _trajectory_omega * cosf(sy),
+		-_trajectory_az * _trajectory_omega * _trajectory_omega * _trajectory_omega * cosf(sz));
+}
 
-	R(1, 0) = spsi * cth;
-	R(1, 1) = spsi * sth * sphi + cpsi * cphi;
-	R(1, 2) = spsi * sth * cphi - cpsi * sphi;
+void MyController::trajectoryReference(float t, TrajectoryReference &reference) const
+{
+	const matrix::Vector3f center = _trajectory_origin_ned + matrix::Vector3f(0.f, 0.f, -0.9f);
 
-	R(2, 0) = -sth;
-	R(2, 1) = cth * sphi;
-	R(2, 2) = cth * cphi;
+	if (t < _spinup_duration) {
+		reference.position = _trajectory_origin_ned;
 
-	/*
-	 * 注意：
-	 * 这里保持原来的相对转速关系 omega - r，不要改成 omega + r。
-	 *
-	 * omega1 / omega2 本身就是旋翼相对于机体的转速符号。
-	 * 现在我们规定负 omega 产生向上升力，所以只需要让 omega 命令为负。
-	 * 机体自旋角速度 r 的坐标定义没有变，因此相对转速仍然是 omega - r。
-	 */
-	const float weff1 = omega1 - r;
-	const float weff2 = omega2 - r;
-
-	/*
-	 * 原模型：T = _b * weff * |weff|，表示正转速产生正升力。
-	 * 现在物理约定改为：负转速 / 反转产生正升力。
-	 *
-	 * kUpwardLiftSpinSign = -1，因此：
-	 * weff < 0 时，T = -_b * weff * |weff| > 0。
-	 */
-	const float T1 = kUpwardLiftSpinSign * _b * weff1 * fabsf(weff1);
-	const float T2 = kUpwardLiftSpinSign * _b * weff2 * fabsf(weff2);
-	const float u1 = T1 + T2;
-
-	const matrix::Vector3f b3 = R * matrix::Vector3f(0.f, 0.f, 1.f);
-
-	/*
-	 * 偏航反扭矩不用额外手动反号。
-	 * 因为 weff 已经是带符号转速：
-	 * weff 为负时，weff * |weff| 自然为负，偏航反扭矩方向自然反过来。
-	 */
-	const float tau_z_est = _kq * (weff1 * fabsf(weff1) + weff2 * fabsf(weff2));
-	const float r_dot_est = ((_Jx - _Jy) * p * q + tau_z_est - yawDrag(r)) / _Jz;
-
-	matrix::Vector3f zd_E = cmd.zd_cmd_E;
-	matrix::Vector3f zd_dot_E = cmd.zd_dot_cmd_E;
-	matrix::Vector3f zd_ddot_E = cmd.zd_ddot_cmd_E;
-
-	const float nzd = zd_E.norm();
-
-	if (nzd > 1e-6f) {
-		zd_E /= nzd;
+	} else if (t < _spinup_duration + _takeoff_duration) {
+		const matrix::Vector3f figure8_initial_velocity(
+			_trajectory_ax * _trajectory_omega,
+			_trajectory_ay * 2.f * _trajectory_omega,
+			_trajectory_az * _trajectory_omega);
+		minJerkReference(t - _spinup_duration, _takeoff_duration,
+				 _trajectory_origin_ned, center,
+				 figure8_initial_velocity, reference);
 
 	} else {
-		zd_E = matrix::Vector3f(0.f, 0.f, 1.f);
+		figure8Reference(t - _spinup_duration - _takeoff_duration, reference);
+	}
+}
+
+void MyController::updatePositionLoop(float trajectory_time,
+				      const matrix::Vector3f &position,
+				      const matrix::Vector3f &velocity)
+{
+	TrajectoryReference reference{};
+	TrajectoryReference shifted{};
+	trajectoryReference(trajectory_time, reference);
+
+	if (trajectory_time < _spinup_duration + _takeoff_duration) {
+		shifted = reference;
+
+	} else {
+		figure8Reference(trajectory_time - _spinup_duration - _takeoff_duration,
+				 shifted, _ff_time_shift);
 	}
 
-	const matrix::Vector3f c = R.transpose() * zd_E;
+	const matrix::Vector3f position_error = reference.position - position;
+	_state.position_integral = constrainElements(
+		_state.position_integral + position_error * kPositionPeriod,
+		_position_integral_limit);
 
-	const float c1 = c(0);
-	const float c2 = c(1);
-	const float c3 = c(2);
+	matrix::Vector3f velocity_correction = multiplyElements(_kp_position, position_error)
+		+ multiplyElements(_ki_position, _state.position_integral);
+	velocity_correction = constrainElements(velocity_correction, _velocity_correction_limit);
 
-	const float c3_safe = signNZ(c3) * math::max(fabsf(c3), _c3_eps);
+	_state.position_sp.reference = reference;
+	_state.position_sp.accel_ff = multiplyElements(_accel_ff_gain, shifted.acceleration);
+	_state.position_sp.jerk_ff = multiplyElements(_accel_ff_gain, shifted.jerk);
+	_state.position_sp.velocity_sp = multiplyElements(_velocity_ff_gain, shifted.velocity)
+		+ velocity_correction;
+	_state.position_sp.velocity_sp_dot = multiplyElements(_velocity_ff_gain, shifted.acceleration)
+		+ multiplyElements(_kp_position, reference.velocity - velocity)
+		+ multiplyElements(_ki_position, position_error);
+	_state.position_sp.position_error = position_error;
+}
 
-	const matrix::Vector3f u_ff = R.transpose() * zd_dot_E;
-	const matrix::Vector3f omegaB(p, q, r);
+void MyController::updateVelocityLoop(const matrix::Vector3f &velocity,
+				      const matrix::Vector3f &acceleration_estimate)
+{
+	// The MATLAB velocity loop reads translationalAcceleration() from the
+	// plant. In SITL reconstruct the same free-flight quantity from the
+	// identified rotor states; differentiating sampled position twice injects
+	// a large artificial term into desired_down_axis_dot during takeoff.
+	_state.acceleration_estimate = acceleration_estimate;
+	const matrix::Vector3f velocity_error = _state.position_sp.velocity_sp - velocity;
+	_state.velocity_integral = constrainElements(
+		_state.velocity_integral + velocity_error * kVelocityPeriod,
+		_velocity_integral_limit);
 
-	const matrix::Vector3f u_ff_dot =
-		matrix::Vector3f(u_ff.cross(omegaB)) + R.transpose() * zd_ddot_E;
+	const matrix::Vector3f acceleration_command = _state.position_sp.accel_ff
+		+ multiplyElements(_kp_velocity, velocity_error)
+		+ multiplyElements(_ki_velocity, _state.velocity_integral);
+	const matrix::Vector3f force_desired = _mass
+		* (matrix::Vector3f(0.f, 0.f, _gravity) - acceleration_command);
+	const float force_magnitude = math::max(force_desired.norm(), 1e-9f);
+	const matrix::Vector3f desired_down_axis = force_desired / force_magnitude;
+	const matrix::Vector3f force_desired_dot = -_mass
+		* (_state.position_sp.jerk_ff
+		   + multiplyElements(_kp_velocity,
+			_state.position_sp.velocity_sp_dot - _state.acceleration_estimate)
+		   + multiplyElements(_ki_velocity, velocity_error));
+	const matrix::Vector3f projected_force_dot = force_desired_dot
+		- desired_down_axis * desired_down_axis.dot(force_desired_dot);
 
-	const matrix::Vector3f c_dot =
-		matrix::Vector3f(c.cross(omegaB)) + u_ff;
+	_state.outer.reference = _state.position_sp.reference;
+	_state.outer.velocity_sp = _state.position_sp.velocity_sp;
+	_state.outer.acceleration_cmd = acceleration_command;
+	_state.outer.desired_down_axis = desired_down_axis;
+	_state.outer.desired_down_axis_dot = projected_force_dot / force_magnitude;
+	_state.outer.position_error = _state.position_sp.position_error;
+	_state.outer.velocity_error = velocity_error;
+	_state.outer.thrust_sum_ref = force_magnitude;
+}
 
-	const float c1_dot = c_dot(0);
-	const float c2_dot = c_dot(1);
-	const float c3_dot = c_dot(2);
+void MyController::controllerStep(float dt, const matrix::Dcmf &rotation,
+				  const matrix::Vector3f &body_rate,
+				  const float rotor_feedback[2], ControllerOutput &output)
+{
+	const float step_dt = math::constrain(dt, 0.002f, 0.02f);
+	const matrix::Vector3f e3(0.f, 0.f, 1.f);
+	const matrix::Vector3f gamma = rotation * e3;
+	matrix::Vector3f gamma_desired = _state.outer.desired_down_axis;
 
-	const float p_d = (r * c1 - u_ff(1) - _k_c2 * c2) / c3_safe;
-	const float q_d = (r * c2 + u_ff(0) + _k_c1 * c1) / c3_safe;
+	if (gamma_desired.norm() > 1e-6f) {
+		gamma_desired.normalize();
 
-	const float z_p = p - p_d;
-	const float z_q = q - q_d;
-
-	const float Np = r * c1 - u_ff(1) - _k_c2 * c2;
-	const float Nq = r * c2 + u_ff(0) + _k_c1 * c1;
-
-	const float Np_dot = r_dot_est * c1 + r * c1_dot - u_ff_dot(1) - _k_c2 * c2_dot;
-	const float Nq_dot = r_dot_est * c2 + r * c2_dot + u_ff_dot(0) + _k_c1 * c1_dot;
-
-	const float p_d_dot = (Np_dot * c3_safe - Np * c3_dot) / (c3_safe * c3_safe);
-	const float q_d_dot = (Nq_dot * c3_safe - Nq * c3_dot) / (c3_safe * c3_safe);
-
-	/*
-	 * 陀螺耦合项保持原公式。
-	 * 因为 omega1 / omega2 已经是负值，反转带来的符号变化会自然进入公式。
-	 */
-	const float f_p = (_Jy - _Jz) * q * r - _Jr * (omega1 + omega2) * q;
-	const float f_q = (_Jz - _Jx) * p * r + _Jr * (omega1 + omega2) * p;
-
-	const float tau_x_d = -f_p + _Jx * (p_d_dot - _k_p * z_p - c2 * c3);
-	const float tau_y_d = -f_q + _Jy * (q_d_dot - _k_q * z_q + c1 * c3);
-
-	const matrix::Vector3f tau_perp_d_B(tau_x_d, tau_y_d, 0.f);
-	const matrix::Vector3f tau_perp_d_E = R * tau_perp_d_B;
-
-	const float mhx = tau_perp_d_E(0);
-	const float mhy = tau_perp_d_E(1);
-
-	const float a = sinf(theta) * sinf(phi);
-	const float b = cosf(phi);
-	const float detM = a * a + b * b;
-
-	float alpha_c_raw = 0.f;
-	float alpha_s_raw = 0.f;
-
-	if (detM > _det_eps) {
-		const float inv00 =  a / detM;
-		const float inv01 =  b / detM;
-		const float inv10 = -b / detM;
-		const float inv11 =  a / detM;
-
-		alpha_c_raw = (2.f / _l) * (inv00 * mhx + inv01 * mhy);
-		alpha_s_raw = (2.f / _l) * (inv10 * mhx + inv11 * mhy);
+	} else {
+		gamma_desired = e3;
 	}
 
-	xc.alpha_cf += dt * (-_lambda_alpha * (xc.alpha_cf - alpha_c_raw));
-	xc.alpha_sf += dt * (-_lambda_alpha * (xc.alpha_sf - alpha_s_raw));
+	const matrix::Vector3f omega_command_inertial =
+		gamma_desired.cross(_state.outer.desired_down_axis_dot)
+		+ _direction_gain * gamma.cross(gamma_desired);
+	const matrix::Vector3f rate_sp_body = rotation.transpose() * omega_command_inertial;
+	float rate_sp[2] {
+		math::constrain(rate_sp_body(0), -_rate_sp_limit, _rate_sp_limit),
+		math::constrain(rate_sp_body(1), -_rate_sp_limit, _rate_sp_limit)
+	};
 
-	float u1_ref = cmd.u1_ref;
+	if (!_state.rate_initialized) {
+		_state.rate_sp_previous[0] = rate_sp[0];
+		_state.rate_sp_previous[1] = rate_sp[1];
+		_state.rate_initialized = true;
 
-	if (_use_vertical_comp) {
-		const float b3z_safe = math::max(b3(2), _b3z_eps);
-		u1_ref = _m * _g / b3z_safe;
+	} else {
+		const float decay = expf(-2.f * M_PI_F * _rate_derivative_cutoff_hz * step_dt);
+
+		for (int axis = 0; axis < 2; ++axis) {
+			const float raw_derivative = (rate_sp[axis] - _state.rate_sp_previous[axis]) / step_dt;
+			_state.rate_sp_dot[axis] = decay * _state.rate_sp_dot[axis]
+				+ (1.f - decay) * raw_derivative;
+			_state.rate_sp_previous[axis] = rate_sp[axis];
+		}
 	}
 
-	const float e_u = u1 - u1_ref;
-	const float u1_cmd_unsat = u1_ref - _k_up * e_u - _k_ui * xc.eta_u;
+	const float rotor_momentum = _rotor_inertia
+		* (math::max(rotor_feedback[0], 0.f) + math::max(rotor_feedback[1], 0.f));
+	const float a12 = ((_jy - _jz) * body_rate(2) - rotor_momentum) / _jx;
+	const float a21 = ((_jz - _jx) * body_rate(2) + rotor_momentum) / _jy;
+	float virtual_acceleration[2] {
+		-_rate_gain[0] * body_rate(0) - a12 * rate_sp[1]
+			+ _rate_gain[0] * rate_sp[0] + _state.rate_sp_dot[0],
+		-_rate_gain[1] * body_rate(1) - a21 * rate_sp[0]
+			+ _rate_gain[1] * rate_sp[1] + _state.rate_sp_dot[1]
+	};
 
-	// const float gain_spin = 1.f - expf(-math::max(tk - _t_spinup, 0.f) / 0.8f);
-	// const float delta_raw = gain_spin * (xc.alpha_cf * cosf(psi) + xc.alpha_sf * sinf(psi));
-	const float delta_raw = (xc.alpha_cf * cosf(psi) + xc.alpha_sf * sinf(psi));
+	for (int axis = 0; axis < 2; ++axis) {
+		if (!PX4_ISFINITE(virtual_acceleration[axis])) {
+			virtual_acceleration[axis] = 0.f;
+		}
 
-	const float u1_cmd_min = fabsf(delta_raw) + _u1_min_margin;
+		virtual_acceleration[axis] = math::constrain(
+			virtual_acceleration[axis], -_accel_limit[axis], _accel_limit[axis]);
+	}
 
-	const float u1_max = _u1_max_factor * _m * _g;
-	const float u1_cmd = math::constrain(u1_cmd_unsat, u1_cmd_min, u1_max);
+	const float torque_sp[2] {_jx * virtual_acceleration[0], _jy * virtual_acceleration[1]};
 
-	const float eta_u_dot = e_u + _k_aw * (u1_cmd - u1_cmd_unsat);
-	xc.eta_u += dt * eta_u_dot;
+	// Independent geometric spin phase chi from the attached MATLAB controller.
+	const matrix::Vector3f b2_inertial = rotation * matrix::Vector3f(0.f, 1.f, 0.f);
+	const matrix::Vector3f b3_inertial = gamma;
+	matrix::Vector3f reference_axis(1.f, 0.f, 0.f);
+	float projection = reference_axis.dot(b3_inertial);
+	matrix::Vector3f phase_normal = reference_axis - projection * b3_inertial;
+	float phase_normal_norm = phase_normal.norm();
 
-	const float delta_max = math::max(u1_cmd - 1e-6f, 0.f);
-	const float delta = math::constrain(delta_raw, -delta_max, delta_max);
+	if (phase_normal_norm < 1e-4f) {
+		reference_axis = matrix::Vector3f(0.f, 1.f, 0.f);
+		projection = reference_axis.dot(b3_inertial);
+		phase_normal = reference_axis - projection * b3_inertial;
+		phase_normal_norm = math::max(phase_normal.norm(), 1e-4f);
+	}
 
-	const float T1_cmd = math::max((u1_cmd - delta) * 0.5f, 0.f);
-	const float T2_cmd = math::max((u1_cmd + delta) * 0.5f, 0.f);
+	const matrix::Vector3f tangent1 = phase_normal / phase_normal_norm;
+	matrix::Vector3f tangent2 = b3_inertial.cross(tangent1);
 
-	// const float T1_cmd = math::max((u1_cmd) * 0.5f, 0.f);
-	// const float T2_cmd = math::max((u1_cmd) * 0.5f, 0.f);
+	if (tangent2.norm() > 1e-6f) {
+		tangent2.normalize();
+	}
 
-	/*
-	 * 正升力命令 T_cmd > 0 对应负的等效转速命令。
-	 * 这里不能再生成正 sqrt，而是生成 -sqrt。
-	 */
-	const float weff1_cmd = kUpwardLiftSpinSign * sqrtf(math::max(T1_cmd / _b, 0.f));
-	const float weff2_cmd = kUpwardLiftSpinSign * sqrtf(math::max(T2_cmd / _b, 0.f));
+	const float chi = atan2f(b2_inertial.dot(tangent2), b2_inertial.dot(tangent1));
+	const matrix::Vector3f b3_dot = rotation * body_rate.cross(e3);
+	const float projection_dot = reference_axis.dot(b3_dot);
+	const matrix::Vector3f phase_normal_dot =
+		-projection_dot * b3_inertial - projection * b3_dot;
+	const matrix::Vector3f tangent1_dot =
+		(phase_normal_dot - tangent1 * tangent1.dot(phase_normal_dot)) / phase_normal_norm;
+	const float chi_dot = body_rate(2) - tangent2.dot(tangent1_dot);
+	const float phase_schedule = math::constrain(
+		(fabsf(chi_dot) - _gz_phase_spin_start)
+		/ (_gz_phase_spin_full - _gz_phase_spin_start), 0.f, 1.f);
+	const float chi_modulated = chi + phase_schedule * copysignf(_gz_phase_lead, chi_dot);
 
-	/*
-	 * 保留原来的“转速限幅”逻辑，但把范围从 [0, _omega_max]
-	 * 改成 [-_omega_max, 0]。
-	 */
-	out.omega1_cmd = math::constrain(weff1_cmd + r, -_omega_max, 0.f);
-	out.omega2_cmd = math::constrain(weff2_cmd + r, -_omega_max, 0.f);
+	const matrix::Vector3f desired_torque_inertial =
+		rotation * matrix::Vector3f(torque_sp[0], torque_sp[1], 0.f);
+	const matrix::Vector3f desired_torque_perpendicular = desired_torque_inertial
+		- b3_inertial * b3_inertial.dot(desired_torque_inertial);
+	float alpha_raw[2] {
+		(-2.f / _arm_length) * tangent1.dot(desired_torque_perpendicular),
+		(-2.f / _arm_length) * tangent2.dot(desired_torque_perpendicular)
+	};
 
-	out.T1_cmd = T1_cmd;
-	out.T2_cmd = T2_cmd;
+	if (!PX4_ISFINITE(alpha_raw[0]) || !PX4_ISFINITE(alpha_raw[1])) {
+		alpha_raw[0] = 0.f;
+		alpha_raw[1] = 0.f;
+	}
 
-	out.p_d = p_d;
-	out.q_d = q_d;
-	out.tau_x_d = tau_x_d;
-	out.tau_y_d = tau_y_d;
-	out.u1_cmd = u1_cmd;
-	out.delta = delta;
+	const float alpha_decay = expf(-_alpha_filter_rate * step_dt);
+	_state.alpha[0] = alpha_decay * _state.alpha[0] + (1.f - alpha_decay) * alpha_raw[0];
+	_state.alpha[1] = alpha_decay * _state.alpha[1] + (1.f - alpha_decay) * alpha_raw[1];
+	const float delta_raw = _state.alpha[0] * cosf(chi_modulated)
+		+ _state.alpha[1] * sinf(chi_modulated);
+	const float thrust_sum_max = 2.2f * _mass * _gravity;
+	const float thrust_sum = math::min(
+		math::max(_state.outer.thrust_sum_ref, fabsf(delta_raw) + 0.10f), thrust_sum_max);
+	const float delta_limit = math::max(thrust_sum - 1e-6f, 0.f);
+	const float delta = math::constrain(delta_raw, -delta_limit, delta_limit);
+	const float thrust[2] {
+		math::max(0.5f * (thrust_sum - delta), 0.f),
+		math::max(0.5f * (thrust_sum + delta), 0.f)
+	};
+
+	const float motor_desired[2] {
+		math::constrain(sqrtf(thrust[0] / _thrust_coefficient) - body_rate(2), 0.f, _motor_max),
+		math::constrain(sqrtf(thrust[1] / _thrust_coefficient) - body_rate(2), 0.f, _motor_max)
+	};
+	const float motor_base = math::constrain(
+		sqrtf(0.5f * thrust_sum / _thrust_coefficient) - body_rate(2), 0.f, _motor_max);
+	const float motor_operating_point = sqrtf(_mass * _gravity / (2.f * _thrust_coefficient))
+		- _body_spin_nominal;
+	const float slow_delta = motor_base - motor_operating_point;
+
+	if (!_state.motor_comp_initialized) {
+		for (int motor = 0; motor < 2; ++motor) {
+			_state.motor_slow_filter[motor] = slow_delta;
+			_state.motor_command_previous[motor] = motor_desired[motor];
+		}
+
+		_state.motor_comp_initialized = true;
+
+	} else {
+		for (int motor = 0; motor < 2; ++motor) {
+			const float decay = expf(-step_dt / _motor_inverse_lambda[motor]);
+			_state.motor_slow_filter[motor] = decay * _state.motor_slow_filter[motor]
+				+ (1.f - decay) * slow_delta;
+		}
+	}
+
+	float motor_command[2] {};
+
+	for (int motor = 0; motor < 2; ++motor) {
+		const float slow_command = motor_operating_point
+			+ (_state.motor_slow_filter[motor]
+			   + (_motor_tau[motor] / _motor_inverse_lambda[motor])
+			   * (slow_delta - _state.motor_slow_filter[motor])) / _motor_gain[motor];
+		const float phase_ideal = atanf(chi_dot * _motor_tau[motor]);
+		const float phase_lead = math::constrain(
+			_motor_sync_blend * phase_ideal,
+			-_motor_phase_lead_max[motor], _motor_phase_lead_max[motor]);
+		const float gain_ideal = sqrtf(1.f + (fabsf(chi_dot) * _motor_tau[motor])
+			* (fabsf(chi_dot) * _motor_tau[motor])) / _motor_gain[motor];
+		const float sync_gain = math::min(
+			1.f + _motor_sync_blend * (gain_ideal - 1.f), _motor_sync_gain_max[motor]);
+		const float phase = chi_modulated + phase_lead;
+		const float phase_delta = math::constrain(
+			_state.alpha[0] * cosf(phase) + _state.alpha[1] * sinf(phase),
+			-delta_limit, delta_limit);
+		const float phase_thrust = motor == 0
+			? 0.5f * (thrust_sum - phase_delta)
+			: 0.5f * (thrust_sum + phase_delta);
+		const float phase_motor = math::constrain(
+			sqrtf(math::max(phase_thrust, 0.f) / _thrust_coefficient) - body_rate(2),
+			0.f, _motor_max);
+		const float unclipped = slow_command + sync_gain * (phase_motor - motor_base);
+		const float max_step = _motor_slew_rate[motor] * step_dt;
+		motor_command[motor] = math::constrain(
+			_state.motor_command_previous[motor]
+			+ math::constrain(unclipped - _state.motor_command_previous[motor], -max_step, max_step),
+			0.f, _motor_max);
+		_state.motor_command_previous[motor] = motor_command[motor];
+	}
+
+	output.outer = _state.outer;
+	output.omega_command[0] = motor_command[0];
+	output.omega_command[1] = motor_command[1];
+	output.thrust_command[0] = thrust[0];
+	output.thrust_command[1] = thrust[1];
+	output.rate_sp[0] = rate_sp[0];
+	output.rate_sp[1] = rate_sp[1];
+	output.torque_sp[0] = torque_sp[0];
+	output.torque_sp[1] = torque_sp[1];
+	output.alpha_raw[0] = alpha_raw[0];
+	output.alpha_raw[1] = alpha_raw[1];
+	output.alpha[0] = _state.alpha[0];
+	output.alpha[1] = _state.alpha[1];
+	output.delta = delta;
+	output.phase_chi = chi;
+	output.phase_rate = chi_dot;
 }
 
 void MyController::Run()
 {
 	if (should_exit()) {
+		_birotor_state_sub.unregisterCallback();
 		ScheduleClear();
 		exit_and_cleanup();
 		return;
 	}
 
 	const uint64_t now_us = hrt_absolute_time();
+	_birotor_state_sub.update(&_estimator);
+	_armed_sub.update(&_armed);
 
-	if (_birotor_state_sub.updated()) {
-		_birotor_state_sub.copy(&_birotor_state);
+	float dt = kAttitudePeriod;
+
+	if (_last_run_us != 0) {
+		dt = math::constrain((now_us - _last_run_us) * 1e-6f, 0.002f, 0.02f);
 	}
 
-	if (_manual_sub.updated()) {
-		_manual_sub.copy(&_manual);
-	}
+	_last_run_us = now_us;
 
-	if (_armed_sub.updated()) {
-		_armed_sub.copy(&_armed);
-	}
-
-	esc_status_s esc_status{};
-
-	if (_esc_status_sub.update(&esc_status) && esc_status.esc_count >= 2) {
-		const float rpm1 = static_cast<float>(esc_status.esc[0].esc_rpm);
-		const float rpm2 = static_cast<float>(esc_status.esc[1].esc_rpm);
-
-		/*
-		 * 反馈转速也统一到本控制器的符号约定：
-		 * 负 RPM = 反转 = 向上升力。
-		 *
-		 * 有些电调反转时仍然只反馈正的 RPM 幅值，
-		 * 所以这里使用 -fabsf(...)，保证控制器内部看到的是负转速。
-		 */
-		if (PX4_ISFINITE(rpm1) && fabsf(rpm1) > 1.f) {
-			_motor1_rpm_meas = kUpwardLiftSpinSign * fabsf(rpm1);
+	if (!_armed.armed) {
+		if (_was_armed) {
+			PX4_INFO("MATLAB v5 figure-eight controller stopped");
 		}
 
-		if (PX4_ISFINITE(rpm2) && fabsf(rpm2) > 1.f) {
-			_motor2_rpm_meas = kUpwardLiftSpinSign * fabsf(rpm2);
-		}
-	}
-
-	if (_rpm_sub.updated()) {
-		_rpm_sub.copy(&_rpm);
-
-		if (PX4_ISFINITE(_rpm.rpm_estimate) && fabsf(_rpm.rpm_estimate) > 1.f) {
-			const float rpm_estimate_reverse = kUpwardLiftSpinSign * fabsf(_rpm.rpm_estimate);
-
-			if (!PX4_ISFINITE(_motor1_rpm_meas)) {
-				_motor1_rpm_meas = rpm_estimate_reverse;
-			}
-
-			if (!PX4_ISFINITE(_motor2_rpm_meas)) {
-				_motor2_rpm_meas = rpm_estimate_reverse;
-			}
-		}
-	}
-
-	float dt = 0.02f;
-
-	if (_last_ctrl_time_us != 0) {
-		dt = (now_us - _last_ctrl_time_us) * 1e-6f;
-		dt = math::constrain(dt, 0.002f, 0.05f);
-	}
-
-	_last_ctrl_time_us = now_us;
-
-	const float tk = now_us * 1e-6f;
-
-	const bool armed = _armed.armed;
-
-	if (!armed) {
-		_xc.alpha_cf = 0.f;
-		_xc.alpha_sf = 0.f;
-		_xc.eta_u = 0.f;
-
-		_last_omega1_cmd = 0.f;
-		_last_omega2_cmd = 0.f;
-
-		_attitude_disarm_sent = false;
-
-		actuator_motors_s motors{};
-		motors.timestamp = now_us;
-		motors.timestamp_sample = now_us;
-		motors.reversible_flags = 0;
-
-		for (int i = 0; i < actuator_motors_s::NUM_CONTROLS; i++) {
-			motors.control[i] = NAN;
-		}
-
-		_actuator_motors_pub.publish(motors);
+		resetControllerState();
+		_trajectory_start_us = 0;
+		_trajectory_origin_initialized = false;
+		_last_motor_command[0] = 0.f;
+		_last_motor_command[1] = 0.f;
+		_was_armed = false;
+		publishStoppedMotors(now_us);
 		return;
 	}
 
-	/*
-	 * ==============================================================
-	 * 使用 birotor_estimator_state 替代原 EKF2 状态
-	 * ==============================================================
-	 *
-	 * 约定：
-	 * 1. q[0..3] = [w, x, y, z]
-	 * 2. angular_velocity[0..2] = [p, q, r]，单位 rad/s
-	 * 3. position[2] / velocity[2] 已经是 Z 轴向下为正
-	 * 4. timestamp 是 PX4 开机时间轴，不能是 UNIX 网络时间
-	 */
+	const bool estimator_time_valid = _estimator.timestamp != 0
+		&& now_us >= _estimator.timestamp
+		&& now_us - _estimator.timestamp < kEstimatorMaxAgeUs;
+	float quaternion_array[4] {
+		_estimator.q[0], _estimator.q[1], _estimator.q[2], _estimator.q[3]
+	};
+	const float quaternion_norm = sqrtf(
+		quaternion_array[0] * quaternion_array[0]
+		+ quaternion_array[1] * quaternion_array[1]
+		+ quaternion_array[2] * quaternion_array[2]
+		+ quaternion_array[3] * quaternion_array[3]);
+	bool finite_state = PX4_ISFINITE(quaternion_norm) && quaternion_norm > 0.5f && quaternion_norm < 1.5f;
 
-	const float q0 = _birotor_state.q[0];
-	const float q1 = _birotor_state.q[1];
-	const float q2 = _birotor_state.q[2];
-	const float q3 = _birotor_state.q[3];
+	for (int i = 0; i < 3; ++i) {
+		finite_state = finite_state && PX4_ISFINITE(_estimator.position[i])
+			&& PX4_ISFINITE(_estimator.velocity[i])
+			&& PX4_ISFINITE(_estimator.angular_velocity[i]);
+	}
 
-	const bool estimator_time_valid =
-		(_birotor_state.timestamp != 0) &&
-		(now_us >= _birotor_state.timestamp) &&
-		((now_us - _birotor_state.timestamp) < kEstimatorMaxAgeUs);
-
-	const bool estimator_q_finite =
-		PX4_ISFINITE(q0) &&
-		PX4_ISFINITE(q1) &&
-		PX4_ISFINITE(q2) &&
-		PX4_ISFINITE(q3);
-
-	const float q_norm = sqrtf(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
-
-	const bool estimator_q_norm_valid =
-		estimator_q_finite &&
-		PX4_ISFINITE(q_norm) &&
-		(q_norm > 0.5f) &&
-		(q_norm < 1.5f);
-
-	const bool estimator_omega_valid =
-		PX4_ISFINITE(_birotor_state.angular_velocity[0]) &&
-		PX4_ISFINITE(_birotor_state.angular_velocity[1]) &&
-		PX4_ISFINITE(_birotor_state.angular_velocity[2]);
-
-	const bool estimator_valid =
-		_birotor_state.valid &&
-		_birotor_state.mocap_valid &&
-		_birotor_state.gyro_valid &&
-		_birotor_state.bias_valid &&
-		estimator_time_valid &&
-		estimator_q_norm_valid &&
-		estimator_omega_valid;
+	const bool estimator_valid = _estimator.valid && _estimator.mocap_valid
+		&& _estimator.gyro_valid && _estimator.bias_valid
+		&& estimator_time_valid && finite_state;
 
 	if (!estimator_valid) {
-		_xc.alpha_cf = 0.f;
-		_xc.alpha_sf = 0.f;
-		_xc.eta_u = 0.f;
+		resetControllerState();
+		_trajectory_start_us = 0;
+		publishStoppedMotors(now_us);
 
-		_last_omega1_cmd = 0.f;
-		_last_omega2_cmd = 0.f;
-
-		actuator_motors_s motors{};
-		motors.timestamp = now_us;
-		motors.timestamp_sample = now_us;
-		motors.reversible_flags = 0;
-
-		for (int i = 0; i < actuator_motors_s::NUM_CONTROLS; i++) {
-			motors.control[i] = NAN;
-		}
-
-		motors.control[0] = 0.f;
-		motors.control[1] = 0.f;
-
-		_actuator_motors_pub.publish(motors);
-
-		if ((now_us - _last_invalid_warn_us) > 1000000) {
-			const float estimator_age_s =
-				(_birotor_state.timestamp != 0 && now_us >= _birotor_state.timestamp) ?
-				((now_us - _birotor_state.timestamp) * 1e-6f) : 999.f;
-
-			PX4_WARN("birotor_estimator_state invalid: valid=%d mocap=%d gyro=%d bias=%d age=%.3f qn=%.3f",
-				 (int)_birotor_state.valid,
-				 (int)_birotor_state.mocap_valid,
-				 (int)_birotor_state.gyro_valid,
-				 (int)_birotor_state.bias_valid,
-				 (double)estimator_age_s,
-				 (double)q_norm);
-
-			_last_invalid_warn_us = now_us;
+		if (now_us - _last_invalid_warning_us > 1000000) {
+			PX4_WARN("estimator invalid; motors stopped (state=%d mocap=%d gyro=%d bias=%d)",
+				 (int)_estimator.valid, (int)_estimator.mocap_valid,
+				 (int)_estimator.gyro_valid, (int)_estimator.bias_valid);
+			_last_invalid_warning_us = now_us;
 		}
 
 		return;
 	}
 
-	float q_normed[4] {};
-	q_normed[0] = q0 / q_norm;
-	q_normed[1] = q1 / q_norm;
-	q_normed[2] = q2 / q_norm;
-	q_normed[3] = q3 / q_norm;
-
-	matrix::Quatf q_est(q_normed);
-	const matrix::Eulerf euler(q_est);
-
-	// 滚转角 / 俯仰角超过 20 度时，立即 disarm 并停止两个电机
-	const float attitude_disarm_limit_rad = 20.0f * M_PI_F / 180.0f;
-
-	const float roll_abs = fabsf(euler.phi());
-	const float pitch_abs = fabsf(euler.theta());
-
-	if ((roll_abs > attitude_disarm_limit_rad) || (pitch_abs > attitude_disarm_limit_rad)) {
-
-		if (!_attitude_disarm_sent) {
-			vehicle_command_s vcmd{};
-			vcmd.timestamp = now_us;
-
-			// MAV_CMD_COMPONENT_ARM_DISARM
-			// param1 = 0 表示 disarm
-			vcmd.command = vehicle_command_s::VEHICLE_CMD_COMPONENT_ARM_DISARM;
-			vcmd.param1 = 0.0f;
-			vcmd.param2 = 0.0f;
-
-			vcmd.target_system = 1;
-			vcmd.target_component = 1;
-			vcmd.source_system = 1;
-			vcmd.source_component = 1;
-			vcmd.from_external = false;
-
-			_vehicle_command_pub.publish(vcmd);
-
-			// 如果你希望只发送一次 disarm，就取消下面这一行注释。
-			// _attitude_disarm_sent = true;
-
-			PX4_WARN("attitude limit exceeded: roll=%.1f deg pitch=%.1f deg, disarm",
-				 (double)(euler.phi() * 180.0f / M_PI_F),
-				 (double)(euler.theta() * 180.0f / M_PI_F));
-		}
-
-		// 立即清零控制器内部状态
-		_xc.alpha_cf = 0.f;
-		_xc.alpha_sf = 0.f;
-		_xc.eta_u = 0.f;
-
-		_last_omega1_cmd = 0.f;
-		_last_omega2_cmd = 0.f;
-
-		// 立即停止本模块发给两个电机的输出
-		actuator_motors_s motors{};
-		motors.timestamp = now_us;
-		motors.timestamp_sample = now_us;
-		motors.reversible_flags = 0;
-
-		for (int i = 0; i < actuator_motors_s::NUM_CONTROLS; i++) {
-			motors.control[i] = NAN;
-		}
-
-		motors.control[0] = 0.f;
-		motors.control[1] = 0.f;
-
-		_actuator_motors_pub.publish(motors);
-
-		return;
+	for (float &component : quaternion_array) {
+		component /= quaternion_norm;
 	}
 
-	const float p = _birotor_state.angular_velocity[0];
-	const float q = _birotor_state.angular_velocity[1];
-	const float r = _birotor_state.angular_velocity[2];
+	const matrix::Quatf attitude_quaternion(quaternion_array);
+	const matrix::Dcmf rotation(attitude_quaternion);
+	const matrix::Eulerf euler(attitude_quaternion);
+	const matrix::Vector3f position(
+		_estimator.position[0], _estimator.position[1], _estimator.position[2]);
+	const matrix::Vector3f velocity(
+		_estimator.velocity[0], _estimator.velocity[1], _estimator.velocity[2]);
+	const matrix::Vector3f body_rate(
+		_estimator.angular_velocity[0], _estimator.angular_velocity[1], _estimator.angular_velocity[2]);
 
-	const bool rpm1_valid =
-		PX4_ISFINITE(_motor1_rpm_meas) && (fabsf(_motor1_rpm_meas) >= _min_rpm_for_feedback);
-
-	const bool rpm2_valid =
-		PX4_ISFINITE(_motor2_rpm_meas) && (fabsf(_motor2_rpm_meas) >= _min_rpm_for_feedback);
-
-	PlantState xp{};
-	xp.phi = euler.phi();
-	xp.theta = euler.theta();
-	xp.psi = euler.psi();
-
-	xp.p = p;
-	xp.q = q;
-	xp.r = r;
-
-	xp.omega1 = rpm1_valid ? (_motor1_rpm_meas * 2.f * M_PI_F / 60.f) : _last_omega1_cmd;
-	xp.omega2 = rpm2_valid ? (_motor2_rpm_meas * 2.f * M_PI_F / 60.f) : _last_omega2_cmd;
-
-	ControllerCommand cmd{};
-
-	if (_manual.valid) {
-		// 左侧摇杆二维位置 -> 合力方向
-		// 默认用 manual.yaw / manual.pitch。
-		// 若你的物理左摇杆不是 yaw/pitch，需要在 QGC Radio Setup 中重新映射。
-		const float stick_x = math::constrain(_manual.yaw, -1.f, 1.f);
-		const float stick_y = math::constrain(_manual.pitch, -1.f, 1.f);
-
-		const float tilt_x = stick_y * _max_tilt_angle;
-		const float tilt_y = -stick_x * _max_tilt_angle;
-
-		const float x = tanf(tilt_x);
-		const float y = tanf(tilt_y);
-
-		/*
-		 * Z 轴向下：
-		 * 这里保持第三项为 +1，不要改成 -1。
-		 */
-		matrix::Vector3f zd_cmd_E(x, y, 1.f);
-		const float n = zd_cmd_E.norm();
-
-		if (n > 1e-6f) {
-			zd_cmd_E /= n;
-
-		} else {
-			zd_cmd_E = matrix::Vector3f(0.f, 0.f, 1.f);
-		}
-
-		cmd.zd_cmd_E = zd_cmd_E;
-
-		// 右侧摇杆上下 -> 合力大小
-		// throttle: [-1, 1] -> [0, 1]
-		const float thr01 = 0.5f * (math::constrain(_manual.throttle, -1.f, 1.f) + 1.f);
-
-		const float u1_min = _u1_min_factor * _m * _g;
-		const float u1_max = _u1_max_factor * _m * _g;
-
-		cmd.u1_ref = u1_min + thr01 * (u1_max - u1_min);
-
-	} else {
-		cmd.zd_cmd_E = matrix::Vector3f(0.f, 0.f, 1.f);
-		cmd.u1_ref = _m * _g;
+	if (!_trajectory_origin_initialized) {
+		_trajectory_origin_ned = position;
+		_trajectory_origin_initialized = true;
+		_trajectory_start_us = now_us;
+		resetControllerState();
+		PX4_INFO("MATLAB v5 full controller started: takeoff then 3D figure-eight");
 	}
 
-	// zd_dot / zd_ddot 数值微分 + 低通
-	const matrix::Vector3f raw_zd_dot = (cmd.zd_cmd_E - _zd_prev_E) / dt;
+	_was_armed = true;
+	const float trajectory_time = (now_us - _trajectory_start_us) * 1e-6f;
 
-	const float tau_dot = 1.f / (2.f * M_PI_F * math::max(_zd_dot_lpf_hz, 0.1f));
-	const float alpha_dot = dt / (tau_dot + dt);
+	// Exact zero-order-hold propagation of the same identified affine motor
+	// model used by the Gazebo plant. This state substitutes for the generic
+	// gz_bridge ESC topic, which echoes commands rather than actual rotor RPM.
+	for (int motor = 0; motor < 2; ++motor) {
+		const float motor_command = math::max(-_last_motor_command[motor], 0.f);
+		const float motor_operating_point = sqrtf(
+			_mass * _gravity / (2.f * _thrust_coefficient)) - _body_spin_nominal;
+		const float motor_equilibrium = motor_command < 1e-6f ? 0.f
+			: motor_operating_point
+			  + _motor_gain[motor] * (motor_command - motor_operating_point);
+		const float decay = expf(-dt / _motor_tau[motor]);
+		_state.motor_speed_estimate[motor] = motor_equilibrium
+			+ (_state.motor_speed_estimate[motor] - motor_equilibrium) * decay;
+	}
 
-	const matrix::Vector3f zd_dot_f =
-		_zd_dot_prev_E + alpha_dot * (raw_zd_dot - _zd_dot_prev_E);
+	const float aero_speed_1 = _state.motor_speed_estimate[0] + body_rate(2);
+	const float aero_speed_2 = _state.motor_speed_estimate[1] + body_rate(2);
+	const float thrust_sum_estimate = _thrust_coefficient
+		* (aero_speed_1 * aero_speed_1 + aero_speed_2 * aero_speed_2);
+	const matrix::Vector3f acceleration_estimate =
+		matrix::Vector3f(0.f, 0.f, _gravity)
+		- (rotation * matrix::Vector3f(0.f, 0.f, 1.f))
+		  * (thrust_sum_estimate / _mass);
 
-	const matrix::Vector3f raw_zd_ddot = (zd_dot_f - _zd_dot_prev_E) / dt;
+	if ((_attitude_tick % 6u) == 0u) {
+		updatePositionLoop(trajectory_time, position, velocity);
+	}
 
-	const float tau_ddot = 1.f / (2.f * M_PI_F * math::max(_zd_ddot_lpf_hz, 0.1f));
-	const float alpha_ddot = dt / (tau_ddot + dt);
+	if ((_attitude_tick % 3u) == 0u) {
+		updateVelocityLoop(velocity, acceleration_estimate);
+	}
 
-	const matrix::Vector3f zd_ddot_f =
-		_zd_ddot_prev_E + alpha_ddot * (raw_zd_ddot - _zd_ddot_prev_E);
+	++_attitude_tick;
+	float rotor_feedback[2] {};
 
-	cmd.zd_dot_cmd_E = zd_dot_f;
-	cmd.zd_ddot_cmd_E = zd_ddot_f;
+	for (int motor = 0; motor < 2; ++motor) {
+		rotor_feedback[motor] = _state.motor_speed_estimate[motor];
+	}
 
-	_zd_prev_E = cmd.zd_cmd_E;
-	_zd_dot_prev_E = zd_dot_f;
-	_zd_ddot_prev_E = zd_ddot_f;
-
-	ControllerOutput ctrl_out{};
-	controllerStep(tk, dt, xp, cmd, _xc, ctrl_out);
-
-	// 保留转速限幅逻辑，但改为负转速升力模式。
-	const float omega1_cmd = math::constrain(ctrl_out.omega1_cmd, -_omega_max, 0.f);
-	const float omega2_cmd = math::constrain(ctrl_out.omega2_cmd, -_omega_max, 0.f);
-
-	_last_omega1_cmd = omega1_cmd;
-	_last_omega2_cmd = omega2_cmd;
-
-	// actuator_motors 语义是归一化控制量。
-	// 这里你的电调链路将其理解为归一化转速命令：
-	// -1 ~ 0 表示反转到停转；负值产生向上升力。
-	const float motor1_norm =
-		math::constrain(omega1_cmd / _omega_max, -1.f, 0.f);
-
-	const float motor2_norm =
-		math::constrain(omega2_cmd / _omega_max, -1.f, 0.f);
+	ControllerOutput output{};
+	controllerStep(dt, rotation, body_rate, rotor_feedback, output);
+	const float signed_command[2] {-output.omega_command[0], -output.omega_command[1]};
+	const float normalized_command[2] {
+		math::constrain(signed_command[0] / _motor_max, -1.f, 0.f),
+		math::constrain(signed_command[1] / _motor_max, -1.f, 0.f)
+	};
+	_last_motor_command[0] = signed_command[0];
+	_last_motor_command[1] = signed_command[1];
 
 	actuator_motors_s motors{};
 	motors.timestamp = now_us;
-	motors.timestamp_sample = now_us;
-
-	// 关键：允许前两个电机输出负值。
-	static_assert(kMotor01ReversibleFlags == 0x0003, "Motor0 and Motor1 reversible flags should be 0x0003");
+	motors.timestamp_sample = _estimator.timestamp_sample;
 	motors.reversible_flags = kMotor01ReversibleFlags;
 
-	for (int i = 0; i < actuator_motors_s::NUM_CONTROLS; i++) {
+	for (int i = 0; i < actuator_motors_s::NUM_CONTROLS; ++i) {
 		motors.control[i] = NAN;
 	}
 
-	motors.control[0] = motor1_norm;
-	motors.control[1] = motor2_norm;
-
+	motors.control[0] = normalized_command[0];
+	motors.control[1] = normalized_command[1];
 	_actuator_motors_pub.publish(motors);
 
-	/*
-	 * 发布控制器内部数据
-	 *
-	 * 这里把 birotor_estimator_state 的状态也一并发布，
-	 * 方便你在 PlotJuggler 里同时查看：
-	 * 估计器输入状态 + 控制器内部变量 + 最终电机命令。
-	 */
-	my_controller_status_s st{};
-	st.timestamp = now_us;
-	st.timestamp_sample = _birotor_state.timestamp_sample;
+	my_controller_status_s status{};
+	status.timestamp = now_us;
+	status.timestamp_sample = _estimator.timestamp_sample;
+	status.estimator_timestamp = _estimator.timestamp;
+	status.estimator_timestamp_sample = _estimator.timestamp_sample;
+	status.estimator_valid = _estimator.valid;
+	status.mocap_valid = _estimator.mocap_valid;
+	status.gyro_valid = _estimator.gyro_valid;
+	status.bias_valid = _estimator.bias_valid;
+	status.estimator_reset_counter = _estimator.reset_counter;
+	status.phi = euler.phi();
+	status.theta = euler.theta();
+	status.psi = euler.psi();
+	status.rate_p = body_rate(0);
+	status.rate_q = body_rate(1);
+	status.rate_r = body_rate(2);
+	status.mocap_age_s = _estimator.mocap_age_s;
+	status.mocap_dt_s = _estimator.mocap_dt_s;
+	status.attitude_residual_norm = _estimator.attitude_residual_norm;
+	status.position_residual_norm = _estimator.position_residual_norm;
+	status.gyro_device_id = _estimator.gyro_device_id;
+	status.omega1_meas = rotor_feedback[0];
+	status.omega2_meas = rotor_feedback[1];
 
-	st.estimator_timestamp = _birotor_state.timestamp;
-	st.estimator_timestamp_sample = _birotor_state.timestamp_sample;
-
-	st.estimator_valid = _birotor_state.valid;
-	st.mocap_valid = _birotor_state.mocap_valid;
-	st.gyro_valid = _birotor_state.gyro_valid;
-	st.bias_valid = _birotor_state.bias_valid;
-
-	st.estimator_reset_counter = _birotor_state.reset_counter;
-
-	// Z 轴向下：这里直接记录估计器输出，不做反号。
-	for (int i = 0; i < 3; i++) {
-		st.position[i] = _birotor_state.position[i];
-		st.velocity[i] = _birotor_state.velocity[i];
-		st.gyro_bias[i] = _birotor_state.gyro_bias[i];
+	for (int i = 0; i < 3; ++i) {
+		status.position[i] = position(i);
+		status.velocity[i] = velocity(i);
+		status.att_q[i + 1] = quaternion_array[i + 1];
+		status.gyro_bias[i] = _estimator.gyro_bias[i];
+		status.reference_position[i] = output.outer.reference.position(i);
+		status.reference_velocity[i] = output.outer.reference.velocity(i);
+		status.reference_acceleration[i] = output.outer.reference.acceleration(i);
 	}
 
-	for (int i = 0; i < 4; i++) {
-		st.att_q[i] = q_normed[i];
-	}
-
-	st.phi = xp.phi;
-	st.theta = xp.theta;
-	st.psi = xp.psi;
-
-	st.rate_p = xp.p;
-	st.rate_q = xp.q;
-	st.rate_r = xp.r;
-
-	st.mocap_age_s = _birotor_state.mocap_age_s;
-	st.mocap_dt_s = _birotor_state.mocap_dt_s;
-	st.attitude_residual_norm = _birotor_state.attitude_residual_norm;
-	st.position_residual_norm = _birotor_state.position_residual_norm;
-
-	st.gyro_device_id = _birotor_state.gyro_device_id;
-
-	st.omega1_meas = xp.omega1;
-	st.omega2_meas = xp.omega2;
-
-	st.zd_x = cmd.zd_cmd_E(0);
-	st.zd_y = cmd.zd_cmd_E(1);
-	st.zd_z = cmd.zd_cmd_E(2);
-
-	st.zd_dot_x = cmd.zd_dot_cmd_E(0);
-	st.zd_dot_y = cmd.zd_dot_cmd_E(1);
-	st.zd_dot_z = cmd.zd_dot_cmd_E(2);
-
-	st.zd_ddot_x = cmd.zd_ddot_cmd_E(0);
-	st.zd_ddot_y = cmd.zd_ddot_cmd_E(1);
-	st.zd_ddot_z = cmd.zd_ddot_cmd_E(2);
-
-	st.u1_ref = cmd.u1_ref;
-
-	st.alpha_cf = _xc.alpha_cf;
-	st.alpha_sf = _xc.alpha_sf;
-	st.eta_u = _xc.eta_u;
-
-	st.p_d = ctrl_out.p_d;
-	st.q_d = ctrl_out.q_d;
-	st.tau_x_d = ctrl_out.tau_x_d;
-	st.tau_y_d = ctrl_out.tau_y_d;
-	st.u1_cmd = ctrl_out.u1_cmd;
-	st.delta = ctrl_out.delta;
-
-	st.t1_cmd = ctrl_out.T1_cmd;
-	st.t2_cmd = ctrl_out.T2_cmd;
-
-	st.omega1_cmd = omega1_cmd;
-	st.omega2_cmd = omega2_cmd;
-
-	st.motor1_norm = motor1_norm;
-	st.motor2_norm = motor2_norm;
-
-	_my_controller_status_pub.publish(st);
+	status.att_q[0] = quaternion_array[0];
+	status.zd_x = output.outer.desired_down_axis(0);
+	status.zd_y = output.outer.desired_down_axis(1);
+	status.zd_z = output.outer.desired_down_axis(2);
+	status.zd_dot_x = output.outer.desired_down_axis_dot(0);
+	status.zd_dot_y = output.outer.desired_down_axis_dot(1);
+	status.zd_dot_z = output.outer.desired_down_axis_dot(2);
+	status.u1_ref = output.outer.thrust_sum_ref;
+	status.alpha_cf = output.alpha[0];
+	status.alpha_sf = output.alpha[1];
+	status.eta_u = 0.f;
+	status.p_d = output.rate_sp[0];
+	status.q_d = output.rate_sp[1];
+	status.tau_x_d = output.torque_sp[0];
+	status.tau_y_d = output.torque_sp[1];
+	status.u1_cmd = output.thrust_command[0] + output.thrust_command[1];
+	status.delta = output.delta;
+	status.t1_cmd = output.thrust_command[0];
+	status.t2_cmd = output.thrust_command[1];
+	status.omega1_cmd = signed_command[0];
+	status.omega2_cmd = signed_command[1];
+	status.motor1_norm = normalized_command[0];
+	status.motor2_norm = normalized_command[1];
+	_controller_status_pub.publish(status);
 }
 
 int MyController::task_spawn(int argc, char *argv[])
@@ -735,36 +666,23 @@ int MyController::task_spawn(int argc, char *argv[])
 		if (instance->init()) {
 			return PX4_OK;
 		}
-
-	} else {
-		PX4_ERR("alloc failed");
 	}
 
 	delete instance;
 	_object.store(nullptr);
 	_task_id = -1;
-
+	PX4_ERR("allocation failed");
 	return PX4_ERROR;
 }
 
 int MyController::print_status()
 {
-	PX4_INFO("my_controller running");
-	PX4_INFO("rpm1=%.1f rpm2=%.1f",
-		 (double)_motor1_rpm_meas,
-		 (double)_motor2_rpm_meas);
-
-	PX4_INFO("alpha_cf=%.4f alpha_sf=%.4f eta_u=%.4f",
-		 (double)_xc.alpha_cf,
-		 (double)_xc.alpha_sf,
-		 (double)_xc.eta_u);
-
-	PX4_INFO("estimator valid=%d mocap=%d gyro=%d bias=%d",
-		 (int)_birotor_state.valid,
-		 (int)_birotor_state.mocap_valid,
-		 (int)_birotor_state.gyro_valid,
-		 (int)_birotor_state.bias_valid);
-
+	PX4_INFO("MATLAB v5 full cascade: position 24 ms, velocity 12 ms, S2/SPC 4 ms");
+	PX4_INFO("trajectory Ax=%.2f Ay=%.2f Az=%.2f omega=%.2f rad/s",
+		 (double)_trajectory_ax, (double)_trajectory_ay,
+		 (double)_trajectory_az, (double)_trajectory_omega);
+	PX4_INFO("motors clockwise-from-above, PX4 command=(%.1f %.1f) rad/s",
+		 (double)_last_motor_command[0], (double)_last_motor_command[1]);
 	return 0;
 }
 
@@ -776,34 +694,27 @@ int MyController::custom_command(int argc, char *argv[])
 int MyController::print_usage(const char *reason)
 {
 	if (reason) {
-		PX4_WARN("%s\n", reason);
+		PX4_WARN("%s", reason);
 	}
 
 	PRINT_MODULE_DESCRIPTION(
 		R"DESCR_STR(
 ### Description
-Single-axis birotor controller.
+Full controller ported from birotor_figure8_tracking_sim_tuned_v5.m:
+- NED/FRD position PI and velocity PI cascade
+- S2 geometric thrust-axis control
+- structure-preserving transverse rate control with relative rotor momentum
+- geometric spin phase and identified two-motor inverse compensation
+- 3D figure-eight trajectory after a 5 s minimum-jerk takeoff
 
-State source:
-- subscribe birotor_estimator_state
-- q[0:3] is converted to Euler angle phi/theta/psi
-- angular_velocity[0:3] is used as body rates p/q/r
-- z axis convention is positive down
-
-Manual mapping:
-- manual.yaw / manual.pitch -> desired force direction
-- manual.throttle -> total thrust magnitude, 0.0mg to 3.0mg
-
-Output:
-- publish actuator_motors[0:1] as negative normalized reverse-speed commands
-- negative motor command means reverse rotation
-- reverse rotation produces upward thrust
+Both rotors rotate clockwise viewed from above and generate upward lift. The
+controller keeps clockwise physical speed positive internally and converts it
+to the negative reversible PX4/Gazebo command only at the actuator boundary.
 )DESCR_STR");
 
 	PRINT_MODULE_USAGE_NAME("my_controller", "controller");
 	PRINT_MODULE_USAGE_COMMAND("start");
 	PRINT_MODULE_USAGE_DEFAULT_COMMANDS();
-
 	return 0;
 }
 

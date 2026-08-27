@@ -33,6 +33,28 @@
 
 #include "GZMixingInterfaceESC.hpp"
 
+#include <cmath>
+
+namespace
+{
+constexpr float kRpmPerRadPerSec = 9.549296585513721f;
+constexpr float kVelocityEpsilon = 1.0e-3f;
+
+float decodeReversibleMotorCommand(uint16_t output, uint16_t encoded_min, uint16_t encoded_max)
+{
+	if (encoded_max <= encoded_min) {
+		return 0.f;
+	}
+
+	const float encoded_min_f = static_cast<float>(encoded_min);
+	const float encoded_max_f = static_cast<float>(encoded_max);
+	const float normalized =
+		(static_cast<float>(output) - encoded_min_f) / (encoded_max_f - encoded_min_f);
+
+	return -encoded_max_f + normalized * (2.f * encoded_max_f);
+}
+}
+
 bool GZMixingInterfaceESC::init(const std::string &model_name)
 {
 
@@ -65,7 +87,10 @@ bool GZMixingInterfaceESC::init(const std::string &model_name)
 bool GZMixingInterfaceESC::updateOutputs(bool stop_motors, uint16_t outputs[MAX_ACTUATORS], unsigned num_outputs,
 		unsigned num_control_groups_updated)
 {
+	(void)num_control_groups_updated;
+
 	unsigned active_output_count = 0;
+	const uint32_t reversible_outputs = _mixing_output.reversibleOutputs();
 
 	for (unsigned i = 0; i < num_outputs; i++) {
 		if (_mixing_output.isFunctionSet(i)) {
@@ -81,7 +106,18 @@ bool GZMixingInterfaceESC::updateOutputs(bool stop_motors, uint16_t outputs[MAX_
 		rotor_velocity_message.mutable_velocity()->Resize(active_output_count, 0);
 
 		for (unsigned i = 0; i < active_output_count; i++) {
-			rotor_velocity_message.set_velocity(i, outputs[i]);
+			float motor_speed = 0.f;
+
+			if (!stop_motors) {
+				if (reversible_outputs & (1u << i)) {
+					motor_speed = decodeReversibleMotorCommand(outputs[i], _mixing_output.minValue(i), _mixing_output.maxValue(i));
+
+				} else {
+					motor_speed = static_cast<float>(outputs[i]);
+				}
+			}
+
+			rotor_velocity_message.set_velocity(i, motor_speed);
 		}
 
 		if (_actuators_pub.Valid()) {
@@ -112,11 +148,13 @@ void GZMixingInterfaceESC::motorSpeedCallback(const gz::msgs::Actuators &actuato
 	esc_status.esc_count = actuators.velocity_size();
 
 	for (int i = 0; i < actuators.velocity_size(); i++) {
+		const float motor_speed_rad_s = static_cast<float>(actuators.velocity(i));
+
 		esc_status.esc[i].timestamp = hrt_absolute_time();
-		esc_status.esc[i].esc_rpm = actuators.velocity(i);
+		esc_status.esc[i].esc_rpm = motor_speed_rad_s * kRpmPerRadPerSec;
 		esc_status.esc_online_flags |= 1 << i;
 
-		if (actuators.velocity(i) > 0) {
+		if (std::fabs(motor_speed_rad_s) > kVelocityEpsilon) {
 			esc_status.esc_armed_flags |= 1 << i;
 		}
 	}

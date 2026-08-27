@@ -11,23 +11,24 @@ bool bias_valid
 
 uint8 estimator_reset_counter
 
-# z-down convention: position[2] positive down
+# controller frame: PX4 NED, position[2] positive down
 float32[3] position
 float32[3] velocity
 
-# quaternion order: w x y z
+# quaternion from body FRD to NED, [w, x, y, z]
 float32[4] att_q
 
-# euler angle from att_q, rad
+# euler angles from att_q, rad
 float32 phi
 float32 theta
 float32 psi
 
-# body angular velocity, rad/s
+# body angular velocity in FRD, rad/s
 float32 rate_p
 float32 rate_q
 float32 rate_r
 
+# gyro bias in FRD, rad/s
 float32[3] gyro_bias
 
 float32 mocap_age_s
@@ -37,11 +38,15 @@ float32 position_residual_norm
 
 uint32 gyro_device_id
 
-# measured motor speed used by controller, rad/s
+# measured positive physical clockwise rotor magnitude, rad/s
 float32 omega1_meas
 float32 omega2_meas
 
-# manual command desired force direction, z-down frame
+float32[3] reference_position
+float32[3] reference_velocity
+float32[3] reference_acceleration
+
+# desired body-down-axis direction in NED
 float32 zd_x
 float32 zd_y
 float32 zd_z
@@ -72,7 +77,7 @@ float32 delta
 float32 t1_cmd
 float32 t2_cmd
 
-# final motor commands, rad/s
+# final signed PX4/Gazebo commands, rad/s; negative means clockwise from above
 float32 omega1_cmd
 float32 omega2_cmd
 

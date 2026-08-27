@@ -1,0 +1,72 @@
+#!/bin/sh
+#
+# @name Gazebo Custom Birotor Vision
+#
+# @type Generic Multicopter
+# @class Copter
+#
+# @maintainer Custom
+#
+
+. ${R}etc/init.d/rc.mc_defaults
+
+param set-default MAV_TYPE 2
+
+PX4_SIMULATOR=${PX4_SIMULATOR:=gz}
+PX4_GZ_WORLD=${PX4_GZ_WORLD:=default}
+PX4_SIM_MODEL=${PX4_SIM_MODEL:=birotor_vision}
+
+param set-default SIM_GZ_EN 1
+param set-default COM_RC_IN_MODE 4
+param set-default COM_DISARM_LAND 0
+param set-default COM_DISARM_PRFLT 0
+
+# my_controller publishes normalized rotor speed directly. Disable the generic
+# multicopter thrust-curve inversion, otherwise hover speed is over-commanded.
+param set THR_MDL_FAC 0.0
+
+# This vehicle uses simulation truth through birotor_mocap_estimator.
+# Disable PX4's default estimator chain and stop already-started instances.
+param set-default EKF2_EN 0
+param set-default LPE_EN 0
+param set-default ATT_EN 0
+
+ekf2 stop
+local_position_estimator stop
+attitude_estimator_q stop
+
+param set-default CA_AIRFRAME 0
+param set-default CA_ROTOR_COUNT 2
+
+param set-default CA_ROTOR0_PX 0.14
+param set-default CA_ROTOR0_PY 0.0
+param set-default CA_ROTOR0_PZ 0.03
+param set-default CA_ROTOR0_KM 0.05
+
+param set-default CA_ROTOR1_PX -0.14
+param set-default CA_ROTOR1_PY 0.0
+param set-default CA_ROTOR1_PZ 0.03
+param set-default CA_ROTOR1_KM 0.05
+
+# Reversible motors: [0, 1382] encodes [-1382, 1382] rad/s.
+# Negative speed is clockwise from above and produces upward lift.
+param set-default SIM_GZ_EC_FUNC1 101
+param set SIM_GZ_EC_MIN1 0
+param set SIM_GZ_EC_MAX1 1382
+param set SIM_GZ_EC_DIS1 691
+param set SIM_GZ_EC_FAIL1 691
+
+param set-default SIM_GZ_EC_FUNC2 102
+param set SIM_GZ_EC_MIN2 0
+param set SIM_GZ_EC_MAX2 1382
+param set SIM_GZ_EC_DIS2 691
+param set SIM_GZ_EC_FAIL2 691
+
+param set-default SIM_GZ_EC_FUNC3 0
+param set-default SIM_GZ_EC_FUNC4 0
+
+param set-default NAV_DLL_ACT 0
+
+birotor_mocap_estimator start
+my_controller start
+commander mode auto:loiter
