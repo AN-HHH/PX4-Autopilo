@@ -53,6 +53,8 @@ void LoggedTopics::add_default_topics()
 	add_optional_topic("airspeed_validated", 200);
 	add_optional_topic("autotune_attitude_control_status", 100);
 	add_optional_topic("birotor_estimator_state", 10);
+	add_optional_topic("motor_compensation_status", 4);
+	add_optional_topic("my_controller_status", 4);
 	add_optional_topic("camera_capture");
 	add_optional_topic("camera_trigger");
 	add_topic("cellular_status", 200);

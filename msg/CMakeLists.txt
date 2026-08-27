@@ -136,6 +136,7 @@ set(msg_files
 	MessageFormatResponse.msg
 	Mission.msg
 	MissionResult.msg
+	MotorCompensationStatus.msg
 	MountOrientation.msg
 	MyControllerStatus.msg
 	NavigatorMissionItem.msg
