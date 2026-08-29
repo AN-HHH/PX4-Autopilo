@@ -223,16 +223,21 @@ void MyController::controllerStep(float tk, float dt,
 	const float reference_spin_rate = t2_E.dot(t1_dot_E);
 	const float chi_dot = r - reference_spin_rate;
 	const float spin_abs = fabsf(chi_dot);
-	const float modulation_schedule_width = math::max(
-		_phase_modulation_spin_full - _phase_modulation_spin_start, 0.1f);
-	const float phase_modulation_blend = math::constrain(
-		(spin_abs - _phase_modulation_spin_start) / modulation_schedule_width, 0.f, 1.f);
-	// For the current counter-clockwise body spin chi_dot is negative, hence a
-	// physical 10 deg lead is represented by a negative phase offset. Using
-	// copysignf keeps the same physical lead if the spin direction is reversed.
-	const float phase_modulation_lead = phase_modulation_blend
-		* copysignf(_phase_modulation_lead, chi_dot);
-	const float phase_modulation_angle = chi + phase_modulation_lead;
+	float carrier_phase_lead = 0.f;
+	float carrier_phase_gain = 1.f;
+
+	// MATLAB SPC carrier compensation, with psi -> chi and r -> chi_dot:
+	// phi=atan(|chi_dot|*tau_hat), signed in the direction of chi_dot.
+	if (_enable_sp_phase_lead_comp && spin_abs >= _sp_phase_comp_min_rate) {
+		const float phase_magnitude = math::min(
+			atanf(spin_abs * _sp_phase_tau_hat), _sp_phase_lead_max);
+		carrier_phase_lead = copysignf(phase_magnitude, chi_dot);
+		carrier_phase_gain = math::min(
+			sqrtf(1.f + (spin_abs * _sp_phase_tau_hat) * (spin_abs * _sp_phase_tau_hat)),
+			_sp_phase_gain_max);
+	}
+
+	const float phase_chi_mod = chi + carrier_phase_lead;
 
 	const matrix::Vector3f tau_E = R * matrix::Vector3f(tau_x_d, tau_y_d, 0.f);
 	const matrix::Vector3f tau_perp_E = tau_E - b3_E * b3_E.dot(tau_E);
@@ -252,8 +257,8 @@ void MyController::controllerStep(float tk, float dt,
 	xc.alpha[1] = alpha_decay * xc.alpha[1] + (1.f - alpha_decay) * alpha_raw[1];
 
 	const float delta_unadvanced = xc.alpha[0] * cosf(chi) + xc.alpha[1] * sinf(chi);
-	const float delta_raw = xc.alpha[0] * cosf(phase_modulation_angle)
-		+ xc.alpha[1] * sinf(phase_modulation_angle);
+	const float delta_raw = carrier_phase_gain
+		* (xc.alpha[0] * cosf(phase_chi_mod) + xc.alpha[1] * sinf(phase_chi_mod));
 	const float u_sum_max = _u1_controller_max_factor * _m * _g;
 	const float u_sum_unbounded = math::max(cmd.u1_ref, fabsf(delta_raw) + _u1_min_margin);
 	const float u_sum = math::min(u_sum_unbounded, u_sum_max);
@@ -337,8 +342,8 @@ void MyController::controllerStep(float tk, float dt,
 	}
 
 	const float chi_lead[2] {
-		phase_modulation_angle + out.motor_phase_command[0],
-		phase_modulation_angle + out.motor_phase_command[1]
+		phase_chi_mod + out.motor_phase_command[0],
+		phase_chi_mod + out.motor_phase_command[1]
 	};
 	float delta_phase[2] {
 		xc.alpha[0] * cosf(chi_lead[0]) + xc.alpha[1] * sinf(chi_lead[0]),
@@ -414,9 +419,9 @@ void MyController::controllerStep(float tk, float dt,
 	out.thrust_axis_error_E = Gamma.cross(Gamma_d);
 	out.phase_chi = chi;
 	out.phase_rate = chi_dot;
-	out.phase_modulation_lead = phase_modulation_lead;
-	out.phase_modulation_angle = phase_modulation_angle;
-	out.phase_modulation_blend = phase_modulation_blend;
+	out.phase_chi_mod = phase_chi_mod;
+	out.carrier_phase_lead = carrier_phase_lead;
+	out.carrier_phase_gain = carrier_phase_gain;
 	out.motor_common_target = motor_base_value;
 	out.motor_compensation_blend = compensation_blend;
 	return;
@@ -623,7 +628,7 @@ void MyController::Run()
 	const matrix::Eulerf euler(q_est);
 
 	// 滚转角 / 俯仰角超过 30 度时，立即 disarm 并停止两个电机
-	const float attitude_disarm_limit_rad = 50.0f * M_PI_F / 180.0f;
+	const float attitude_disarm_limit_rad = 60.0f * M_PI_F / 180.0f;
 
 	const float roll_abs = fabsf(euler.phi());
 	const float pitch_abs = fabsf(euler.theta());
@@ -739,8 +744,8 @@ void MyController::Run()
 		 * Z 轴向下：
 		 * 这里保持第三项为 +1，不要改成 -1。
 		 */
-		// matrix::Vector3f zd_cmd_E(x, y, 1.f);
-		matrix::Vector3f zd_cmd_E(0, 0, 1.f);
+		matrix::Vector3f zd_cmd_E(x, y, 1.f);
+		zd_cmd_E = matrix::Vector3f(0.f, 0.f, 1.f);
 		// const float n = zd_cmd_E.norm();
 
 		// if (n > 1e-6f) {
@@ -872,9 +877,9 @@ void MyController::Run()
 	st.alpha_sin = _xc.alpha[1];
 	st.phase_chi = ctrl_out.phase_chi;
 	st.phase_rate = ctrl_out.phase_rate;
-	st.phase_modulation_lead = ctrl_out.phase_modulation_lead;
-	st.phase_modulation_angle = ctrl_out.phase_modulation_angle;
-	st.phase_modulation_blend = ctrl_out.phase_modulation_blend;
+	st.phase_chi_mod = ctrl_out.phase_chi_mod;
+	st.carrier_phase_lead = ctrl_out.carrier_phase_lead;
+	st.carrier_phase_gain = ctrl_out.carrier_phase_gain;
 	st.delta_unadvanced = ctrl_out.delta_unadvanced;
 	st.delta_raw = ctrl_out.delta_raw;
 	st.delta_cmd = ctrl_out.delta_cmd;
@@ -998,8 +1003,10 @@ int MyController::print_status()
 		 (int)_enable_sp_motor_compensation);
 	PX4_INFO("kR=%.4f kD=(%.4f %.4f)",
 		 (double)_sp_k_R, (double)_sp_k_D[0], (double)_sp_k_D[1]);
-	PX4_INFO("common phase-modulation lead=%.1f deg (signed with phase rate)",
-		 (double)(_phase_modulation_lead * 180.f / M_PI_F));
+	PX4_INFO("carrier phase compensation=%d tau_hat=%.3f s lead_max=%.1f deg",
+		 (int)_enable_sp_phase_lead_comp,
+		 (double)_sp_phase_tau_hat,
+		 (double)(_sp_phase_lead_max * 180.f / M_PI_F));
 	PX4_INFO("identified motors: K=(%.3f %.3f), tau=(%.4f %.4f) s",
 		 (double)_motor_compensation_gain[0], (double)_motor_compensation_gain[1],
 		 (double)_motor_compensation_tau[0], (double)_motor_compensation_tau[1]);

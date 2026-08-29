@@ -87,9 +87,9 @@ private:
 		matrix::Vector3f thrust_axis_error_E{0.f, 0.f, 0.f};
 		float phase_chi{0.f};
 		float phase_rate{0.f};
-		float phase_modulation_lead{0.f};
-		float phase_modulation_angle{0.f};
-		float phase_modulation_blend{0.f};
+		float phase_chi_mod{0.f};
+		float carrier_phase_lead{0.f};
+		float carrier_phase_gain{1.f};
 		bool rate_sp_limited[2]{};
 		bool accel_limited[2]{};
 		bool delta_limited{false};
@@ -200,11 +200,13 @@ private:
 	float _sp_accel_limit[2]{150.f, 150.f};
 	float _sp_alpha_filter_rate{47.39268788f};
 	float _phase_reference_min_norm{1e-4f};
-	// Common phase-modulation lead for the complete rotating control channel.
-	// Its sign follows chi_dot; 10 deg was selected from the latest flight log.
-	float _phase_modulation_lead{0.174532925f};
-	float _phase_modulation_spin_start{5.f};
-	float _phase_modulation_spin_full{9.f};
+	// MATLAB SPC carrier-phase compensation:
+	// lead=sign(chi_dot)*min(atan(|chi_dot|*tau_hat), lead_max).
+	bool _enable_sp_phase_lead_comp{true};
+	float _sp_phase_tau_hat{0.032f};
+	float _sp_phase_lead_max{0.436332313f}; // 25 deg
+	float _sp_phase_gain_max{1.f};
+	float _sp_phase_comp_min_rate{0.5f};
 
 	// Collective-thrust allocation and numerical guards.
 	float _u1_min_margin{0.10f};
@@ -220,11 +222,11 @@ private:
 	float _motor_compensation_tau[2]{0.0787f, 0.0979f};
 	bool _enable_sp_motor_compensation{true};
 	float _motor_compensation_slow_beta{0.60f};
-	float _motor_compensation_amplitude_beta{0.88f};
-	float _motor_compensation_phase_beta{1.00f};
+	float _motor_compensation_amplitude_beta{0.96f};//0.88
+	float _motor_compensation_phase_beta{1.0f};//1
 	float _motor_inverse_filter_tau{0.040f};
 	float _motor_compensation_amplitude_max{1.45f};
-	float _motor_compensation_phase_max{0.785398163f}; // 45 deg
+	float _motor_compensation_phase_max{0.95993108f}; // 45 deg
 	float _motor_compensation_spin_start{5.f};
 	float _motor_compensation_spin_full{9.f};
 	float _motor_compensation_correction_rate[2]{400.f, 300.f}; // rad/s^2

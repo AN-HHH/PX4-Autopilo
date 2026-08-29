@@ -44,12 +44,12 @@ float32 alpha_cos
 float32 alpha_sin
 float32 phase_chi
 float32 phase_rate
-float32 phase_modulation_lead
-float32 phase_modulation_angle
-float32 phase_modulation_blend
+float32 phase_chi_mod
+float32 carrier_phase_lead
+float32 carrier_phase_gain
 
 # Differential-thrust allocator, N and N*m.
-# delta_unadvanced uses phase_chi; delta_raw includes phase_modulation_lead.
+# delta_unadvanced uses phase_chi; delta_raw uses phase_chi_mod and carrier_phase_gain.
 float32 delta_unadvanced
 float32 delta_raw
 float32 delta_cmd
