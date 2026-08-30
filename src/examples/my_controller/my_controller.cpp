@@ -7,12 +7,13 @@
 
 namespace
 {
-// 本控制器的ESC存储约定：负转速命令 / 反转通道 = 产生向上升力。
-// 如果以后又改回“正转速产生向上升力”，只需要把这里改成 1.f。
-static constexpr float kUpwardLiftSpinSign = -1.f;
+// PX4 FRD has +z_B pointing down. Viewed from above, a counter-clockwise
+// rotor therefore has negative angular velocity in the controller model.
+static constexpr float kControllerRotorSpinSign = -1.f;
 
-// actuator_motors[0] 和 actuator_motors[1] 允许输出负值。
-// 负值输出是否真正让电调反转，还取决于后端 UAVCAN / ESC 是否支持反转命令。
+// Keep both channels reversible so zero remains the ESC neutral command.
+// Active commands use only the positive half; ESC direction/configuration
+// must map that positive command to counter-clockwise rotation from above.
 static constexpr int kMotor01ReversibleFlags = (1 << 0) | (1 << 1);
 
 // birotor_estimator_state 最大允许延迟。
@@ -149,11 +150,11 @@ void MyController::controllerStep(float tk, float dt,
 		}
 	}
 
-	// ESC feedback and commands are negative in PX4, while the MATLAB rotor
-	// state is the positive physical clockwise speed magnitude.
+	// Both measured and fallback rotor speeds use the controller convention:
+	// counter-clockwise rotation viewed from above is negative in FRD.
 	const float rotor_relative[2] {
-		math::max(-xp.omega1, 0.f),
-		math::max(-xp.omega2, 0.f)
+		math::min(xp.omega1, 0.f),
+		math::min(xp.omega2, 0.f)
 	};
 	const float H_rotor_relative = _Jr * (rotor_relative[0] + rotor_relative[1]);
 	const float a12 = ((_Jy - _Jz) * r - H_rotor_relative)
@@ -187,7 +188,7 @@ void MyController::controllerStep(float tk, float dt,
 	/*
 	 * Independent geometric spin phase chi. The fixed NED +x axis is
 	 * projected into the b3 tangent plane, so this phase does not use Euler
-	 * yaw and remains consistent while the body spins counter-clockwise (r<0).
+	 * yaw and remains consistent while the body spins clockwise (r>0).
 	 */
 	const matrix::Vector3f b2_E = R * matrix::Vector3f(0.f, 1.f, 0.f);
 	const matrix::Vector3f b3_E = Gamma;
@@ -271,9 +272,12 @@ void MyController::controllerStep(float tk, float dt,
 	// torque is tau_y=l*(T1-T2)=-l*delta.
 	const float T1_cmd = math::max((u_sum - delta) * 0.5f, 0.f);
 	const float T2_cmd = math::max((u_sum + delta) * 0.5f, 0.f);
+	// The rotors now turn counter-clockwise, opposite positive body yaw. Their
+	// signed inertial speeds are r-omega_cmd, so a required speed magnitude
+	// sqrt(T/b) maps to the positive actuator command sqrt(T/b)+r.
 	const float motor_des[2] {
-		math::constrain(sqrtf(T1_cmd / math::max(_b, 1e-9f)) - r, 0.f, _omega_max),
-		math::constrain(sqrtf(T2_cmd / math::max(_b, 1e-9f)) - r, 0.f, _omega_max)
+		math::constrain(sqrtf(T1_cmd / math::max(_b, 1e-9f)) + r, 0.f, _omega_max),
+		math::constrain(sqrtf(T2_cmd / math::max(_b, 1e-9f)) + r, 0.f, _omega_max)
 	};
 
 	/*
@@ -283,10 +287,10 @@ void MyController::controllerStep(float tk, float dt,
 	 * No simulated motor plant is embedded here.
 	 */
 	const float motor_base_value = math::constrain(
-		sqrtf((0.5f * u_sum) / math::max(_b, 1e-9f)) - r, 0.f, _omega_max);
+		sqrtf((0.5f * u_sum) / math::max(_b, 1e-9f)) + r, 0.f, _omega_max);
 	const float hover_ground_speed = sqrtf(
 		(_m * _g) / (2.f * math::max(_b, 1e-9f)));
-	const float motor_operating_point = hover_ground_speed - _motor_operating_spin_rate;
+	const float motor_operating_point = hover_ground_speed + _motor_operating_spin_rate;
 	const float slow_delta = motor_base_value - motor_operating_point;
 
 	if (!_motor_compensation_state.inverse_initialized) {
@@ -353,9 +357,9 @@ void MyController::controllerStep(float tk, float dt,
 	delta_phase[1] = math::constrain(delta_phase[1], -delta_limit, delta_limit);
 	const float motor_phase[2] {
 		math::constrain(sqrtf(math::max((u_sum - delta_phase[0]) * 0.5f, 0.f)
-			/ math::max(_b, 1e-9f)) - r, 0.f, _omega_max),
+			/ math::max(_b, 1e-9f)) + r, 0.f, _omega_max),
 		math::constrain(sqrtf(math::max((u_sum + delta_phase[1]) * 0.5f, 0.f)
-			/ math::max(_b, 1e-9f)) - r, 0.f, _omega_max)
+			/ math::max(_b, 1e-9f)) + r, 0.f, _omega_max)
 	};
 
 	for (int motor = 0; motor < 2; motor++) {
@@ -391,10 +395,10 @@ void MyController::controllerStep(float tk, float dt,
 		motor_cmd_positive[motor] = _motor_compensation_state.applied[motor];
 	}
 
-	// Convert only at the hardware boundary: negative PX4 command means the
-	// physical clockwise motor direction that produces upward thrust.
-	out.omega1_cmd = -motor_cmd_positive[0];
-	out.omega2_cmd = -motor_cmd_positive[1];
+	// The hardware boundary uses a positive actuator command. The ESC is
+	// configured so positive turns both rotors counter-clockwise from above.
+	out.omega1_cmd = motor_cmd_positive[0];
+	out.omega2_cmd = motor_cmd_positive[1];
 	out.T1_cmd = T1_cmd;
 	out.T2_cmd = T2_cmd;
 	out.rate_sp[0] = rate_d[0];
@@ -473,19 +477,19 @@ void MyController::Run()
 			esc_status.esc[1].timestamp : esc_status.timestamp;
 
 		/*
-		 * 反馈转速也统一到本控制器的符号约定：
-		 * 负 RPM = 反转 = 向上升力。
+		 * 反馈转速统一到本控制器的符号约定：
+		 * 从正上方看，逆时针转子转速在 FRD 中为负。
 		 *
-		 * 有些电调反转时仍然只反馈正的 RPM 幅值，
+		 * 有些电调只反馈正的 RPM 幅值，
 		 * 所以这里使用 -fabsf(...)，保证控制器内部看到的是负转速。
 		 */
 		if (PX4_ISFINITE(rpm1)) {
-			_motor1_rpm_meas = kUpwardLiftSpinSign * fabsf(rpm1);
+			_motor1_rpm_meas = kControllerRotorSpinSign * fabsf(rpm1);
 			_motor1_rpm_timestamp_us = rpm1_timestamp_us;
 		}
 
 		if (PX4_ISFINITE(rpm2)) {
-			_motor2_rpm_meas = kUpwardLiftSpinSign * fabsf(rpm2);
+			_motor2_rpm_meas = kControllerRotorSpinSign * fabsf(rpm2);
 			_motor2_rpm_timestamp_us = rpm2_timestamp_us;
 		}
 	}
@@ -508,8 +512,8 @@ void MyController::Run()
 		resetMotorCompensationState();
 		_control_start_time_us = 0;
 
-		_last_omega1_cmd = 0.f;
-		_last_omega2_cmd = 0.f;
+		_last_omega1_controller = 0.f;
+		_last_omega2_controller = 0.f;
 
 		_attitude_disarm_sent = false;
 
@@ -576,8 +580,8 @@ void MyController::Run()
 		resetMotorCompensationState();
 		_control_start_time_us = 0;
 
-		_last_omega1_cmd = 0.f;
-		_last_omega2_cmd = 0.f;
+		_last_omega1_controller = 0.f;
+		_last_omega2_controller = 0.f;
 
 		publishStoppedMotors(now_us);
 
@@ -670,8 +674,8 @@ void MyController::Run()
 		resetMotorCompensationState();
 		_control_start_time_us = 0;
 
-		_last_omega1_cmd = 0.f;
-		_last_omega2_cmd = 0.f;
+		_last_omega1_controller = 0.f;
+		_last_omega2_controller = 0.f;
 
 		// 立即停止本模块发给两个电机的输出。
 		publishStoppedMotors(now_us);
@@ -721,8 +725,8 @@ void MyController::Run()
 	// The active controller contains no simulated motor plant. Fresh per-ESC
 	// DroneCAN feedback supplies rotor angular momentum; between telemetry
 	// samples the last command is the deterministic fallback.
-	xp.omega1 = rpm1_valid ? omega1_feedback : _last_omega1_cmd;
-	xp.omega2 = rpm2_valid ? omega2_feedback : _last_omega2_cmd;
+	xp.omega1 = rpm1_valid ? omega1_feedback : _last_omega1_controller;
+	xp.omega2 = rpm2_valid ? omega2_feedback : _last_omega2_controller;
 
 	ControllerCommand cmd{};
 
@@ -793,14 +797,14 @@ void MyController::Run()
 	 * Live MATLAB-v5 controller output
 	 * ==============================================================
 	 *
-	 * controllerStep() keeps positive physical clockwise rotor magnitudes
-	 * internally. Convert to the negative PX4/DroneCAN convention only at the
-	 * actuator boundary. No identification waveform or simulated plant is
-	 * allowed to override the attitude controller here.
+	 * controllerStep() keeps positive actuator-command magnitudes internally.
+	 * Positive output makes the ESC turn both rotors counter-clockwise from
+	 * above. Rotor feedback is converted separately to negative FRD angular
+	 * velocity before it enters controllerStep().
 	 */
-	const float omega1_target = -ctrl_out.motor_target[0];
-	const float omega2_target = -ctrl_out.motor_target[1];
-	const float omega_common_target = -ctrl_out.motor_common_target;
+	const float omega1_target = ctrl_out.motor_target[0];
+	const float omega2_target = ctrl_out.motor_target[1];
+	const float omega_common_target = ctrl_out.motor_common_target;
 	const float omega1_applied = ctrl_out.omega1_cmd;
 	const float omega2_applied = ctrl_out.omega2_cmd;
 	const bool compensation_enabled = _enable_sp_motor_compensation;
@@ -817,17 +821,19 @@ void MyController::Run()
 	const bool correction_rate_limited[2] {
 		ctrl_out.motor_correction_rate_limited[0], ctrl_out.motor_correction_rate_limited[1]
 	};
-	const float motor1_norm = math::constrain(omega1_applied / _omega_max, -1.f, 0.f);
-	const float motor2_norm = math::constrain(omega2_applied / _omega_max, -1.f, 0.f);
+	const float motor1_norm = math::constrain(omega1_applied / _omega_max, 0.f, 1.f);
+	const float motor2_norm = math::constrain(omega2_applied / _omega_max, 0.f, 1.f);
 
-	_last_omega1_cmd = omega1_applied;
-	_last_omega2_cmd = omega2_applied;
+	// If ESC telemetry is temporarily unavailable, retain the controller-side
+	// sign rather than feeding the positive actuator command back as rotor state.
+	_last_omega1_controller = kControllerRotorSpinSign * omega1_applied;
+	_last_omega2_controller = kControllerRotorSpinSign * omega2_applied;
 
 	actuator_motors_s motors{};
 	motors.timestamp = now_us;
 	motors.timestamp_sample = now_us;
 
-	// 关键：允许前两个电机输出负值。
+	// Reversible mapping keeps zero at neutral, but active commands are positive.
 	static_assert(kMotor01ReversibleFlags == 0x0003, "Motor0 and Motor1 reversible flags should be 0x0003");
 	motors.reversible_flags = kMotor01ReversibleFlags;
 
@@ -901,24 +907,24 @@ void MyController::Run()
 	comp_st.omega1_target = omega1_target;
 	comp_st.omega2_target = omega2_target;
 	comp_st.omega_common_target = omega_common_target;
-	comp_st.omega1_sync_target = -ctrl_out.motor_sync_target[0];
-	comp_st.omega2_sync_target = -ctrl_out.motor_sync_target[1];
-	comp_st.omega1_slow_inverse = -ctrl_out.motor_slow_inverse[0];
-	comp_st.omega2_slow_inverse = -ctrl_out.motor_slow_inverse[1];
-	comp_st.omega1_slow_command = -ctrl_out.motor_slow_command[0];
-	comp_st.omega2_slow_command = -ctrl_out.motor_slow_command[1];
-	comp_st.omega1_sync_command = -ctrl_out.motor_sync_command[0];
-	comp_st.omega2_sync_command = -ctrl_out.motor_sync_command[1];
-	comp_st.omega1_prelimit = -ctrl_out.motor_prelimit[0];
-	comp_st.omega2_prelimit = -ctrl_out.motor_prelimit[1];
+	comp_st.omega1_sync_target = ctrl_out.motor_sync_target[0];
+	comp_st.omega2_sync_target = ctrl_out.motor_sync_target[1];
+	comp_st.omega1_slow_inverse = ctrl_out.motor_slow_inverse[0];
+	comp_st.omega2_slow_inverse = ctrl_out.motor_slow_inverse[1];
+	comp_st.omega1_slow_command = ctrl_out.motor_slow_command[0];
+	comp_st.omega2_slow_command = ctrl_out.motor_slow_command[1];
+	comp_st.omega1_sync_command = ctrl_out.motor_sync_command[0];
+	comp_st.omega2_sync_command = ctrl_out.motor_sync_command[1];
+	comp_st.omega1_prelimit = ctrl_out.motor_prelimit[0];
+	comp_st.omega2_prelimit = ctrl_out.motor_prelimit[1];
 	comp_st.omega1_command = omega1_applied;
 	comp_st.omega2_command = omega2_applied;
 	comp_st.omega1_meas = rpm1_valid ? omega1_feedback : NAN;
 	comp_st.omega2_meas = rpm2_valid ? omega2_feedback : NAN;
 	comp_st.motor1_norm = motor1_norm;
 	comp_st.motor2_norm = motor2_norm;
-	comp_st.correction1 = -ctrl_out.motor_correction[0];
-	comp_st.correction2 = -ctrl_out.motor_correction[1];
+	comp_st.correction1 = ctrl_out.motor_correction[0];
+	comp_st.correction2 = ctrl_out.motor_correction[1];
 	comp_st.beta_slow = _motor_compensation_slow_beta;
 	comp_st.beta_amplitude = _motor_compensation_amplitude_beta;
 	comp_st.beta_phase = _motor_compensation_phase_beta;
@@ -989,9 +995,9 @@ int MyController::print_status()
 	PX4_INFO("rpm1=%.1f rpm2=%.1f",
 		 (double)_motor1_rpm_meas,
 		 (double)_motor2_rpm_meas);
-	PX4_INFO("applied motor command omega1=%.1f omega2=%.1f rad/s",
-		 (double)_last_omega1_cmd,
-		 (double)_last_omega2_cmd);
+	PX4_INFO("controller rotor estimate omega1=%.1f omega2=%.1f rad/s",
+		 (double)_last_omega1_controller,
+		 (double)_last_omega2_controller);
 	PX4_INFO("alpha=(%.4f %.4f), rate_sp=(%.3f %.3f), rate_sp_dot=(%.3f %.3f)",
 		 (double)_xc.alpha[0],
 		 (double)_xc.alpha[1],
@@ -1060,13 +1066,13 @@ Attitude control:
 - no trajectory loop, position loop, or simulated vehicle/motor plant is embedded
 
 Output:
-- publish actuator_motors[0:1] as negative normalized reverse-speed commands
+- publish actuator_motors[0:1] as positive normalized commands
 - CAN1/motor1 is at +x_B; CAN2/motor2 is at -x_B
-- from above both motors turn clockwise while the body reaction spin is counter-clockwise
+- from above both motors turn counter-clockwise while body reaction spin is clockwise (r>0)
 - my_controller_status contains only SPC attitude-controller signals
 - motor_compensation_status contains the identified-model compensation path
-- negative motor command means reverse rotation
-- reverse rotation produces upward thrust
+- positive motor command produces counter-clockwise rotor rotation and upward thrust
+- rotor speed passed into the controller is negative in the FRD convention
 )DESCR_STR");
 
 	PRINT_MODULE_USAGE_NAME("my_controller", "controller");

@@ -1,8 +1,9 @@
 uint64 timestamp
 uint64 timestamp_sample
 
-# PX4/DroneCAN signed rotor-speed commands, rad/s. Negative produces upward
-# thrust in this vehicle. A sync value is the signed deviation from common speed.
+# Actuator-side rotor-speed commands, rad/s. Positive commands produce upward
+# thrust with counter-clockwise rotor rotation viewed from above. A sync value
+# is the signed deviation from the positive common command magnitude.
 float32 omega1_target
 float32 omega2_target
 float32 omega_common_target
@@ -19,7 +20,8 @@ float32 omega2_prelimit
 float32 omega1_command
 float32 omega2_command
 
-# Fresh DroneCAN measurements; NAN means missing or stale.
+# Fresh DroneCAN measurements use the controller's FRD rotor convention:
+# counter-clockwise is negative. NAN means missing or stale.
 float32 omega1_meas
 float32 omega2_meas
 float32 motor1_norm

@@ -95,8 +95,8 @@ private:
 		bool delta_limited{false};
 		bool thrust_upper_limited{false};
 
-		// Positive physical rotor-speed magnitudes. Conversion to the negative
-		// PX4/DroneCAN command convention happens only at the hardware boundary.
+		// Positive actuator-command magnitudes. The ESC maps positive commands
+		// to counter-clockwise rotor rotation when viewed from above.
 		float motor_target[2]{};
 		float motor_common_target{0.f};
 		float motor_sync_target[2]{};
@@ -162,8 +162,9 @@ private:
 	float _esc_temperature[2]{NAN, NAN};
 	uint8_t _esc_online_flags{0};
 
-	float _last_omega1_cmd{0.f};
-	float _last_omega2_cmd{0.f};
+	// Negative FRD rotor-speed estimates used only when ESC RPM is unavailable.
+	float _last_omega1_controller{0.f};
+	float _last_omega2_controller{0.f};
 
 	uint64_t _last_ctrl_time_us{0};
 	uint64_t _last_invalid_warn_us{0};
@@ -215,8 +216,8 @@ private:
 
 	float _omega_max{1381.6f};
 
-	// First-order models identified from the real CAN1/CAN2 ESC logs:
-	// omega_meas(s) / omega_cmd(s) = K / (tau*s + 1).
+	// First-order magnitude models identified from the real CAN1/CAN2 ESC logs:
+	// abs(omega_controller)(s) / omega_actuator(s) = K / (tau*s + 1).
 	// CAN1 is at +x_B and CAN2 is at -x_B.
 	float _motor_compensation_gain[2]{0.982f, 1.002f};
 	float _motor_compensation_tau[2]{0.0787f, 0.0979f};
@@ -231,7 +232,8 @@ private:
 	float _motor_compensation_spin_full{9.f};
 	float _motor_compensation_correction_rate[2]{400.f, 300.f}; // rad/s^2
 	float _motor_command_rate_limit{450.f}; // rad/s^2
-	float _motor_operating_spin_rate{-9.f};
+	// Expected clockwise body spin in PX4 FRD (positive r).
+	float _motor_operating_spin_rate{9.f};
 
 	// ---------- manual mapping ----------
 	float _max_tilt_angle{0.35f};     // rad, 左摇杆最大倾斜角，约 20 度
